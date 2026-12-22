@@ -1,0 +1,24 @@
+# Rust
+/target/
+
+# Cloudflare
+node_modules/
+.wrangler/
+.dev.vars*
+build/
+
+# Local
+.env*
+.claude/settings.local.json
+
+# No Python in this repo (see scripts/no-python.sh)
+*.py
+*.pyw
+*.pyi
+*.pyc
+*.pyd
+*.pyx
+*.ipynb
+__pycache__/
+.venv/
+venv/

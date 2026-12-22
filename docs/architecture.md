@@ -1,0 +1,222 @@
+# Architecture
+
+Researched 2026-12-22. Status: the sending rules exist in `crates/core`; the rest is
+proposed.
+
+## Overview
+
+```
+Driver's PC                      Cloudflare                        Teammates
+iRacing shared memory
+  -> fuel-relay client  --wss-->  Worker -> Durable Object  --wss-->  fuel-relay client
+     (Rust, publishing)           (Rust)    (one shared hub)          or web page
+```
+
+iRacing gives live fuel only to the client of whoever is driving. That client publishes to
+the Worker, and everyone else pulls the data from the Worker. The same app does both jobs and
+switches automatically, so nobody needs a browser open. The web page is an extra.
+
+## Decisions
+
+### 1. Only the driver in the car publishes
+
+A client that isn't driving has no live fuel data (confirmed by the team), so its local
+`FuelLevel` is never used or sent.
+
+- **Driving** (`IsOnTrack` true, `IsReplayPlaying` false, `TeamRacing` set): publish.
+- **Not driving:** send nothing, and receive the team's live fuel from the Worker.
+
+`IsOnTrack` is true only for the user who is in the car, so extra open clients send nothing. Requiring a team session stops teammates practising alone from using the allowance.
+
+| While driving | Sends |
+|---|---|
+| More than 5 laps of fuel left | Once per lap, when `LapCompleted` goes up |
+| 5 laps or fewer left | Live: every 5 seconds, slower only if the budget requires it (decision 4) |
+| Below 10 km/h, whatever the fuel level | Every 5 minutes |
+| Entering or leaving pit road, getting in or out of the car | Straight away |
+
+- "Laps left" uses the average of the last 3 clean laps, never a whole-race average.
+- Live mode ends above 6 laps left, so a changing average can't switch it on and off.
+- Until a clean lap is complete there is no estimate, so the car sends once per lap.
+- A client never sends twice within 5 seconds. Events inside that gap merge into the next message.
+- Between updates, viewers estimate the level from the 3-lap average and mark it as an estimate.
+
+The rules are in `crates/core/src/publish.rs`.
+
+At a driver swap the roles switch and the next client takes over. The lap history stays in the
+Durable Object. If the publisher drops out, everyone sees the age of the last update instead
+of an old number that looks live.
+
+### 2. Our own small shared-memory reader
+
+We need about 15 variables, so we write a small reader on `windows-sys` instead of taking
+a dependency.
+
+| Crate | Why not |
+|---|---|
+| `kerb` 0.6.0 | Active and MIT, and the best reference. But it opens the event `IRSDKDataValidEventName`, while the SDK header and pyirsdk both use `IRSDKDataValidEvent`. If the open fails it falls back to a 16 ms sleep. Its `read_frame` also skips the overwrite check in step 4 below. |
+| `pitwall` 0.1.0 | Single release, October 2025. Brings in Tokio. |
+| `iracing` 0.4.1 | Last released in 2020. |
+
+How the reader works:
+
+1. Open `Local\IRSDKMemMapFileName` read-only and wait on `Local\IRSDKDataValidEvent`.
+2. Check the header version and the connected bit. Bounds-check every offset.
+3. Look variables up by name. Offsets are not fixed, and the list varies by car.
+4. Choose the buffer with the highest `tickCount`, copy it, then read `tickCount` again.
+   If it changed, the sim overwrote the buffer during the copy: discard it and retry.
+5. Parse the session YAML only when `sessionInfoUpdate` changes. It may be UTF-8 or
+   Windows-1252, so check for the encoding marker.
+
+### 3. A Rust Worker with one shared hub
+
+The `worker` crate (0.9.0) supports Durable Objects, SQLite storage, hibernating WebSockets
+and per-socket attachments. That lets the client and Worker share the same message types and
+fuel maths.
+
+All teams use a single Durable Object, the hub. One object per team was the first idea, but a
+single hub is better at this size (about 12 cars and 100 viewers):
+
+- It sees every message, so it can enforce the shared budget without extra requests.
+- A viewer needs one connection for any number of teams.
+- An object that never sleeps uses about 11,000 of the 13,000 GB-s allowed per day. One hub fits
+  even then. Twelve objects would not.
+
+In the hub:
+
+- Cars are stored by `SubSessionID` + `TeamID`, so a team can run several.
+- Use the hibernation API (`accept_web_socket`), never `ws.accept()`, which bills for the
+  whole connection.
+- Memory is lost on hibernation. Laps and the budget live in SQLite, saved once per lap. The
+  latest state and each socket's role live in socket attachments, which cost no row writes.
+- Avoid timers, because they prevent hibernation. Keep-alives are WebSocket protocol pings,
+  which Cloudflare doesn't bill.
+
+Trade-off: `workers-rs` describes itself as having rough edges, and `wrangler` needs Node on
+developer machines and in CI. Drivers need neither.
+
+### 4. Free-plan budget
+
+The limits belong to the Cloudflare account, so all teams share them. The target is 12 teams, each
+with one car and up to 8 teammates.
+
+| Limit (per day) | Free plan | 12 teams racing for 24 hours |
+|---|---|---|
+| Object requests | 100,000 | About 47,000: 33,400 from drivers, 13,800 from viewers reconnecting |
+| Object duration | 13,000 GB-s | At most about 11,000 |
+| SQLite rows written | 100,000 | Roughly 25,000: laps and budget saves |
+
+The first row is simulated with 90-second laps, 40-lap stints, all teams pitting together, and every
+teammate returning to the page every 10 minutes. Cloudflare bills 20 incoming messages as one
+request, but doesn't say whether that applies to the free limit, so we assume it doesn't. Messages
+sent out to viewers are free, and so are static files.
+
+**Sharing the allowance.** No VPS is needed. The hub counts every message and connection, and plans
+for 80,000 a day to keep a reserve.
+
+- While the day is on pace, every live car sends every 5 seconds. The day may run 10,000 ahead.
+- Beyond that, the interval is seconds until midnight UTC x live cars / requests left.
+- If that passes 60 seconds, or the allowance is spent, live updates stop. Laps still arrive.
+- The hub sends the interval to the driver's client. If none arrives, the client uses 15 seconds.
+- The hub disconnects any client that ignores its interval.
+
+The rules are in `crates/core/src/budget.rs`.
+
+### 5. Teammates get data only while they are looking
+
+Sending to viewers is free, but every connection and every message from a viewer counts.
+
+- **Looking** means the page is visible, and either has focus or has the cursor over it. For the
+  desktop client, the same applies to its window.
+- After 30 seconds of not looking, the page disconnects. The delay stops quick tab switches from
+  costing a request each. While disconnected it receives nothing and costs nothing.
+- On return it reconnects, which costs one request, and gets the latest state at once.
+- While paused, the page dims and shows the age of its data, so old numbers never look live.
+- Viewers send nothing except their keys and team selection when connecting.
+
+**One packet, chosen teams.** A viewer picks teams from those it has a view key for. On connecting it
+gets one packet covering all of them, then only the cars that change. Teams it has no key for are
+never sent, because fuel data is useful to rivals.
+
+### 6. Access
+
+- Two long random keys per team: one to publish, one to view.
+- The Worker stores only hashes, as a secret, and rejects unknown keys before reaching the
+  hub. Otherwise strangers could use up the quota.
+- The viewer link carries its key after the `#`, so it isn't sent in the page request. The
+  page sends it as the first WebSocket message.
+
+## Data
+
+**Telemetry:** `FuelLevel`, `FuelLevelPct`, `FuelUsePerHour`, `Lap`, `LapCompleted`,
+`LapDistPct`, `SessionNum`, `SessionState`, `SessionTime`, `SessionTimeRemain`,
+`SessionLapsRemainEx`, `SessionFlags`, `OnPitRoad`, `IsOnTrack`, `IsReplayPlaying`.
+
+**Session YAML:** `SubSessionID`, `TeamID`, `TeamName`, `UserName`, `DriverCarIdx`,
+`DriverCarFuelMaxLtr`, `DriverCarMaxFuelPct`, `DriverCarFuelKgPerLtr`.
+
+`FuelLevel` is in litres, or kWh for electric cars. `FuelUsePerHour` is in kg/h, so
+converting it needs `DriverCarFuelKgPerLtr`.
+
+## Fuel maths
+
+- **Fuel per lap:** the level when `LapCompleted` goes up, minus the level the next time it does. The
+  sim detects the finish line, so we don't.
+- **Skipped laps:** any lap that touched pit road, gained fuel, included a tow or reset, or
+  wasn't seen from start to finish. Caution laps are kept but flagged.
+- **Two rolling windows:** the last 3 clean laps and the last 10. There is no whole-race average.
+- **Laps left in tank:** level / 3-lap average.
+- **Shown:** last lap and both averages.
+- **Laps to the finish:** the session's lap count, or time remaining / average lap time,
+  rounded up, plus one for safety in timed races.
+- **Fuel to add:** laps to finish x 10-lap average + margin - level, capped by free tank space.
+  Usable tank is `DriverCarFuelMaxLtr` x `DriverCarMaxFuelPct` (to be confirmed live).
+
+Laps are stored under session + car + lap number. After a dropout the client can resend them
+without creating duplicates.
+
+## Layout
+
+```
+crates/core/     message types and fuel maths; no I/O, runs everywhere
+crates/client/   Windows app: reader, lap tracking, upload
+crates/worker/   Worker, Durable Object and static viewer page
+```
+
+The client uses the Windows TLS stack (`native-tls`), which avoids a C toolchain dependency.
+
+## Milestones
+
+1. **Local calculator.** `core` and `client`: read iRacing and print live fuel numbers in a
+   terminal. Add `--record` so real sessions can be replayed in tests.
+   *Done when the numbers match the in-car fuel display over a stint that includes a pit stop.*
+2. **Relay.** Worker, Durable Object and a basic viewer page.
+   *Done when a teammate who isn't driving sees live fuel in the client and on a phone, and a
+   network dropout loses no laps.*
+3. **Team race.** Driver swaps, stint history, several cars.
+   *Done when a real two-driver session keeps one continuous history.*
+4. **Easy to install.** Signed single `.exe`, tray icon, start with Windows, in-game overlay.
+
+**Measure in milestone 2:** real daily usage in the Cloudflare dashboard, against the table above.
+
+Milestone 1 comes first because everything depends on correct numbers, and it needs no
+Cloudflare account.
+
+## To confirm in a live session
+
+- That `IsOnTrack` switches cleanly between the two clients at a driver swap.
+- Whether `DriverCarFuelMaxLtr` already includes the session's fuel limit.
+- How `SessionLapsRemainEx` behaves in timed races.
+- That `LapCompleted` goes up once per lap, and carries on counting after a driver swap.
+
+## Sources
+
+- iRacing: [SDK header (mirror)](https://github.com/apihlaja/node-irsdk/blob/master/src/cpp/irsdk/irsdk_defines.h),
+  [variable list](https://github.com/mpapenbr/goirsdk/blob/v0.6.0/variables.md),
+  [unofficial SDK docs](https://sajax.github.io/irsdkdocs/),
+  [kerb](https://docs.rs/crate/kerb/0.6.0)
+- Cloudflare: [Durable Objects pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/),
+  [WebSockets](https://developers.cloudflare.com/durable-objects/best-practices/websockets/),
+  [Workers limits](https://developers.cloudflare.com/workers/platform/limits/),
+  [static assets](https://developers.cloudflare.com/workers/static-assets/billing-and-limitations/),
+  [workers-rs](https://github.com/cloudflare/workers-rs)
