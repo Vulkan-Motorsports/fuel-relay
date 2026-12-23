@@ -27,6 +27,19 @@ pub struct Budget {
 }
 
 impl Budget {
+    /// Continues from a saved count after the hub restarts.
+    pub fn resume(now: u64, used: u32) -> Self {
+        Self {
+            day: Self::day(now),
+            used,
+            live_cars: HashMap::new(),
+        }
+    }
+
+    pub fn day(now: u64) -> u64 {
+        now / DAY
+    }
+
     /// Counts one connection. `now` is Unix time in seconds, here and below; Cloudflare's
     /// limits also reset at midnight UTC.
     pub fn connection(&mut self, now: u64) {

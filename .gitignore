@@ -6,6 +6,8 @@ node_modules/
 .wrangler/
 .dev.vars*
 build/
+!.dev.vars.example
+/crates/worker/secrets.json
 
 # Local
 .env*

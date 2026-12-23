@@ -1,0 +1,16 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "worker",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": [
+        "--prefix",
+        "crates/worker",
+        "run",
+        "dev"
+      ],
+      "port": 8787
+    }
+  ]
+}

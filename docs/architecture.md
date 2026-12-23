@@ -1,7 +1,7 @@
 # Architecture
 
-Researched 2026-12-22. Status: the sending rules exist in `crates/core`; the rest is
-proposed.
+Researched 2026-12-22. Status: the sending rules, Worker, hub and a basic viewer
+page exist. The Windows client doesn't yet, and nothing is deployed.
 
 ## Overview
 
@@ -39,7 +39,7 @@ A client that isn't driving has no live fuel data (confirmed by the team), so it
 - Live mode ends above 6 laps left, so a changing average can't switch it on and off.
 - Until a clean lap is complete there is no estimate, so the car sends once per lap.
 - A client never sends twice within 5 seconds. Events inside that gap merge into the next message.
-- Between updates, viewers estimate the level from the 3-lap average and mark it as an estimate.
+- Viewers see how old each reading is. Estimating the level between updates can come later.
 
 The rules are in `crates/core/src/publish.rs`.
 
@@ -132,7 +132,7 @@ Sending to viewers is free, but every connection and every message from a viewer
   costing a request each. While disconnected it receives nothing and costs nothing.
 - On return it reconnects, which costs one request, and gets the latest state at once.
 - While paused, the page dims and shows the age of its data, so old numbers never look live.
-- Viewers send nothing except their keys and team selection when connecting.
+- Viewers never send messages. The hub disconnects one that does.
 
 **One packet, chosen teams.** A viewer picks teams from those it has a view key for. On connecting it
 gets one packet covering all of them, then only the cars that change. Teams it has no key for are
@@ -144,7 +144,7 @@ never sent, because fuel data is useful to rivals.
 - The Worker stores only hashes, as a secret, and rejects unknown keys before reaching the
   hub. Otherwise strangers could use up the quota.
 - The viewer link carries its key after the `#`, so it isn't sent in the page request. The
-  page sends it as the first WebSocket message.
+  page sends it in the `Sec-WebSocket-Protocol` header, the only one a browser can set.
 
 ## Data
 
@@ -180,7 +180,8 @@ without creating duplicates.
 ```
 crates/core/     message types and fuel maths; no I/O, runs everywhere
 crates/client/   Windows app: reader, lap tracking, upload
-crates/worker/   Worker, Durable Object and static viewer page
+crates/worker/   Worker, hub and static viewer page
+crates/tools/    team key generator and end-to-end tests
 ```
 
 The client uses the Windows TLS stack (`native-tls`), which avoids a C toolchain dependency.

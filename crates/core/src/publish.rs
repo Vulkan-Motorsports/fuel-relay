@@ -6,6 +6,8 @@
 
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use crate::telemetry::Sample;
 
 /// Hard minimum between messages. Caps a client at 17,280 messages a day whatever happens.
@@ -21,7 +23,7 @@ pub const SLOW_SPEED: f32 = 10.0 / 3.6;
 pub const SLOW_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 /// Why a message should be sent now.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reason {
     StartedDriving,
     /// Must not carry the current fuel level, which is no longer valid.
