@@ -62,8 +62,8 @@ You need [Rust](https://rustup.rs). The driver app builds on Windows:
 cargo release-app
 ```
 
-The result is `target/release/fuel-relay.exe`. It connects to a server on your own PC until you put a public
-address in `crates/client/src/relay.rs`.
+The result is `target/release/fuel-relay.exe`. It connects to a server on your own PC unless you set
+`FUEL_RELAY_URL` while building. GitHub builds the released version when a version tag is pushed.
 
 To run or deploy the server you also need Node.js and the `wasm32-unknown-unknown` Rust target. See
 [docs/deploy.md](docs/deploy.md).

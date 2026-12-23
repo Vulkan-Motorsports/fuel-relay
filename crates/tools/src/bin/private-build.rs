@@ -29,6 +29,11 @@ fn main() -> io::Result<ExitCode> {
         }
     }
 
+    // Only the app is built with plain cargo. This lets it run on PCs without Microsoft's C++ runtime.
+    if program == "cargo" {
+        flags.push("-Ctarget-feature=+crt-static".into());
+    }
+
     let mut command = Command::new(program);
     command
         .args(arguments)

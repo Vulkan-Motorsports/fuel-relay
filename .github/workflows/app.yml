@@ -1,0 +1,78 @@
+# Tests and builds the driver app. A version tag such as v0.1.0 also publishes it.
+name: app
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check the version and relay address
+        if: github.ref_type == 'tag'
+        env:
+          FUEL_RELAY_URL: ${{ vars.FUEL_RELAY_URL }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match version $version in Cargo.toml"
+            exit 1
+          fi
+          case "$FUEL_RELAY_URL" in
+            https://*) ;;
+            *) echo "::error::Set the repository variable FUEL_RELAY_URL to the relay's https address"
+               exit 1 ;;
+          esac
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+
+      - name: Build the app
+        env:
+          RELEASE_URL: ${{ github.ref_type == 'tag' && vars.FUEL_RELAY_URL || '' }}
+        run: |
+          if [ -n "$RELEASE_URL" ]; then export FUEL_RELAY_URL="$RELEASE_URL"; fi
+          cargo release-app --locked
+          mkdir dist
+          cp target/release/fuel-relay.exe dist/
+          cd dist
+          ./fuel-relay.exe --help
+          sha256sum fuel-relay.exe > fuel-relay.exe.sha256
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: fuel-relay
+          path: dist
+          retention-days: 7
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: fuel-relay
+          path: dist
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
