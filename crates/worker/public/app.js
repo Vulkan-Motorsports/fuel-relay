@@ -318,5 +318,10 @@ addEventListener("blur", update);
 addEventListener("hashchange", takeKeysFromLink);
 setInterval(() => { if (document.visibilityState === "visible") render(); }, 1000);
 
-takeKeysFromLink();
-update();
+// Without TLS anyone on the network could read the key. Local testing is fine.
+if (location.protocol === "http:" && !["localhost", "127.0.0.1"].includes(location.hostname)) {
+  location.protocol = "https:";
+} else {
+  takeKeysFromLink();
+  update();
+}

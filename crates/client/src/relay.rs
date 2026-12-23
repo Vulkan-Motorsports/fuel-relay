@@ -2,8 +2,11 @@
 
 use fuel_relay_core::protocol::encode_name;
 
-/// Used unless `--relay` says otherwise. Change this to the public address when deploying.
-pub const DEFAULT: &str = "http://localhost:8787";
+/// Used unless `--relay` says otherwise. Release builds set `FUEL_RELAY_URL` to the public address.
+pub const DEFAULT: &str = match option_env!("FUEL_RELAY_URL") {
+    Some(address) => address,
+    None => "http://localhost:8787",
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Relay {
@@ -75,7 +78,8 @@ mod tests {
             relay.own_link("k", "Al"),
             "https://fuel.example.dev/#k,name.416c"
         );
-        let local = Relay::parse(DEFAULT).unwrap();
+        assert!(Relay::parse(DEFAULT).is_ok(), "{DEFAULT}");
+        let local = Relay::parse("http://localhost:8787").unwrap();
         assert_eq!(local.team_link("k"), "http://localhost:8787/#k");
         for bad in [
             "",

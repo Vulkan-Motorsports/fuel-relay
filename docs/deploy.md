@@ -39,7 +39,13 @@ cargo test -p fuel-relay-tools -p fuel-relay-client -- --ignored
    This uploads the Worker, the hub and the viewer page, and prints the address. The hub is created
    on its first use. A later deploy keeps the teams but briefly disconnects everyone.
 
-3. Put that address in `DEFAULT` in `crates/client/src/relay.rs`, and build the driver app.
+3. Tell GitHub the address, so release builds of the driver app use it:
+
+   ```
+   gh variable set FUEL_RELAY_URL --body https://<address>
+   ```
+
+   Installed apps keep the address they were built with, so changing it later means a new release.
 
 ## Use it
 
@@ -62,6 +68,8 @@ Build it from the repo root:
 cargo release-app
 ```
 
+It uses the relay on your own PC unless the environment variable `FUEL_RELAY_URL` is set while building.
+
 Always build it this way before sharing it. A plain `cargo build` puts your PC's folder names, and so
 usually your user name, inside the file.
 
@@ -71,6 +79,21 @@ The result is `target/release/fuel-relay.exe`. It keeps only the user's own iRac
 - `fuel-relay --solo` also works outside team sessions, for trying it out. It uses the shared daily
   allowance.
 - `fuel-relay --relay http://localhost:8787` uses another relay.
+
+## Release the driver app
+
+Set `version` in `Cargo.toml`, merge that to `main`, then tag it:
+
+```
+git switch main
+git pull
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+GitHub tests the code, builds the app and publishes it with its SHA-256 checksum. It refuses if the tag and
+version differ, or if `FUEL_RELAY_URL` isn't set. People need access to this repository to download from it
+while it is private.
 
 ## Check usage
 
