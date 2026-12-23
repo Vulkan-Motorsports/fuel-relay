@@ -107,7 +107,7 @@ with one car and up to 8 teammates.
 |---|---|---|
 | Object requests | 100,000 | About 47,000: 33,400 from drivers, 13,800 from viewers reconnecting |
 | Object duration | 13,000 GB-s | At most about 11,000 |
-| SQLite rows written | 100,000 | Roughly 25,000: laps and budget saves |
+| SQLite rows written | 100,000 | Roughly 40,000: laps, cars, connections and usage |
 
 The first row is simulated with 90-second laps, 40-lap stints, all teams pitting together, and every
 teammate returning to the page every 10 minutes. Cloudflare bills 20 incoming messages as one
@@ -150,12 +150,18 @@ comes from iRacing and is shown beside the team name on the car.
 
 - Teams register themselves. A client joins with iRacing's `TeamID`, `TeamName` and `UserID`. The team is
   online until its last client leaves, which also clears the pick.
-- The hub gives each team one long random key and hands it to every client that joins. The client shows
-  it as a link and opens it with Enter. The link stays the same for 30 days after its last use, so a
+- Each client makes a random secret and sends it when joining. Only the same secret can replace a connection.
+  An impostor using a teammate's name and ID shows up as a second driver, and the page numbers both. We
+  chose this over refusing a second PC, which could lock out a driver who changes PCs, or whose ID a rival
+  used first. The page sees only a hash of the secret, never the iRacing ID.
+- Only the picked driver's laps are saved, and none beyond the lap the car is on.
+- The hub gives each team one long random key and hands it to every client that joins. The client keeps
+  it off the screen, opens it with Enter and copies it with `c`. The link stays the same for 30 days after its last use, so a
   dropout doesn't break open pages.
 - While a teammate drives, iRacing shows only the driver's name and gives this user as an ID. The client
   remembers its user's name from when they last drove, and shows `Driver <ID>` until then.
-- Trade-off: team IDs aren't secret, so a modified client could pose as a teammate and get the link.
+- Trade-off: team IDs aren't secret, so a modified client could join as a new teammate, get the link,
+  see the fuel and pick itself. It can't replace a real driver, and shows up in the list.
   iRacing offers nothing that proves membership. A shared password would close this, but every
   driver would have to enter it, so we chose to do without.
 - Anyone with the link can watch and pick.
@@ -165,16 +171,22 @@ comes from iRacing and is shown beside the team name on the car.
 | Abuse | What stops it |
 |---|---|
 | Connecting over and over | 10 attempts per address per minute, refused before the hub |
-| Too many teams | 12 online at once (`MAX_TEAMS`) |
+| Too many teams | 12 online at once (`MAX_TEAMS`), and 3 per address. When full, a team that has sent no fuel for 15 minutes gives way, and so does anyone using `--solo` |
+| Using up the daily allowance | 8,000 messages and connections and 3,000 saved laps per address per day |
+| Huge messages | Measured before they are copied into the hub's memory, then refused above 4 KB |
+| Other websites joining as a driver | Refused if the browser's `Origin` header is present |
 | Too many viewers | 8 slots per team |
-| Too many drivers' clients | 16 per team, iRacing's own limit |
+| Too many drivers' clients | 16 per team, iRacing's own limit, and 8 per address |
 | Sending or picking too fast, or invalid data | Disconnected, and the address is refused for 10 minutes |
 | The page itself reconnecting too often | At least 10 seconds between connections, with growing delays after failures |
 
 Cloudflare's rate limiter is approximate and counts separately in each of its locations. Requests it
 refuses still count toward the Worker's own limit of 100,000 a day, but not toward the hub's. If the
 Worker's limit ran out, new connections would fail until midnight UTC. People sharing one internet
-connection share one address, so a block affects all of them.
+connection share one address, so a block affects all of them. An IPv6 /64 network counts as one address.
+
+The address limits are in `crates/core/src/access.rs`. Cloudflare's request logs are off, because they would
+include links, names and addresses. Errors are still logged.
 
 ## Data
 
@@ -225,7 +237,8 @@ The client uses the Windows TLS stack (`native-tls`), which avoids a C toolchain
 - Reads iRacing 10 times a second. After 10 seconds without new values it treats the sim as closed.
 - Connects while in a team session. Idle time costs nothing, because Cloudflare answers pings for free.
 - Waits for each answer, then at least 5 seconds. After a failure it waits 10 to 60 seconds, or 2
-  minutes if the relay refused it, then joins again and sends the newest values and every unconfirmed lap.
+  minutes if the relay refused it, then joins again and sends the newest values. Unconfirmed laps follow, the
+  newest first and 10 at a time. No answer for 90 seconds counts as a failure too.
 - Only one copy runs per PC.
 
 ## Milestones

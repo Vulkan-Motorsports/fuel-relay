@@ -8,7 +8,7 @@ tool. Drivers only need `fuel-relay.exe`, and viewers only a browser.
 No Cloudflare account is needed. From `crates/worker`:
 
 ```
-npm install
+npm ci
 cp .dev.vars.example .dev.vars
 npm run dev
 ```
@@ -52,8 +52,8 @@ cargo test -p fuel-relay-tools -p fuel-relay-client -- --ignored
 There is nothing to set up. Each driver starts `fuel-relay.exe` and leaves it running. In a team session
 the team goes online by itself, under its iRacing name.
 
-- **Open the page:** press Enter in the app's window. For someone without the app, send them the link it
-  shows. Each team has 8 places for watching.
+- **Open the page:** press Enter in the app's window. For someone without the app, type `c` and Enter to copy
+  the link. Each team has 8 places for watching.
 - **Driver swap:** anyone on the page presses the new driver's name. Only that driver's app sends fuel.
 - The team goes offline when the last app leaves the session.
 
@@ -73,8 +73,8 @@ It uses the relay on your own PC unless the environment variable `FUEL_RELAY_URL
 Always build it this way before sharing it. A plain `cargo build` puts your PC's folder names, and so
 usually your user name, inside the file.
 
-The result is `target/release/fuel-relay.exe`. It keeps only the user's own iRacing name, in
-`%APPDATA%\FuelRelay`.
+The result is `target/release/fuel-relay.exe`. It keeps the user's own iRacing name and a random
+secret for each relay in `%APPDATA%\FuelRelay`.
 
 - `fuel-relay --solo` also works outside team sessions, for trying it out. It uses the shared daily
   allowance.
@@ -87,13 +87,15 @@ Set `version` in `Cargo.toml`, merge that to `main`, then tag it:
 ```
 git switch main
 git pull
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.1.1
+git push origin v0.1.1
 ```
 
 GitHub tests the code, builds the app and publishes it with its SHA-256 checksum. It refuses if the tag and
-version differ, or if `FUEL_RELAY_URL` isn't set. People need access to this repository to download from it
-while it is private.
+version differ, or if `FUEL_RELAY_URL` isn't set.
+
+When the messages between the app and the relay change, deploy the relay first. Older apps then say that the
+relay needs a newer app. Version 0.1.1 was such a change.
 
 ## Check usage
 

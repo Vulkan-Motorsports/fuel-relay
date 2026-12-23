@@ -12,7 +12,7 @@ use fuel_relay_core::race::RaceLeft;
 use fuel_relay_core::telemetry::Sample;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Memory::{
-    FILE_MAP_READ, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+    FILE_MAP_READ, MEM_COMMIT, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
     OpenFileMappingW, UnmapViewOfFile, VirtualQuery,
 };
 
@@ -323,6 +323,10 @@ impl View {
             }
             let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
             if VirtualQuery(base, &mut info, size_of_val(&info)) == 0 {
+                return None;
+            }
+            // Reading memory that is only reserved would crash.
+            if info.State != MEM_COMMIT {
                 return None;
             }
             view.len = info.RegionSize;

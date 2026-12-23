@@ -18,7 +18,7 @@
 <main id="teams"></main>
 <form id="settings">
   <label>Your name <input id="name" autocomplete="nickname" maxlength="24" required></label>
-  <label>Team link <input id="key" placeholder="From the app" autocomplete="off" spellcheck="false" pattern="(.*#)?\s*[A-Za-z0-9\-]+\s*"></label>
+  <label>Team link <input id="key" placeholder="From the app" autocomplete="off" spellcheck="false" pattern="(.*[#,])?\s*[0-9a-f]{48}(,.*)?\s*" title="The link that the app copies"></label>
   <button>Save</button>
   <button type="button" id="forget">Remove all teams</button>
 </form>

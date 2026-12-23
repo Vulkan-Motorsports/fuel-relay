@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::access::{SOLO_PREFIX, is_device};
 use crate::publish::Reason;
 use crate::race::RaceLeft;
 
@@ -14,6 +15,10 @@ pub const PUBLISH_PATH: &str = "/ws/publish";
 pub const WATCH_PATH: &str = "/ws/watch";
 /// The hub closes a connection that sends a longer message.
 pub const MAX_MESSAGE_BYTES: usize = 4096;
+/// Laps in one update. The hub saves only this many. Enough to fill the longest average.
+pub const MAX_LAPS_PER_MESSAGE: usize = 10;
+/// More than any race, so a made-up lap can't sort after every real one for ever.
+const MAX_LAP: i32 = 10_000;
 
 /// Viewers each team can have at once.
 pub const TEAM_SLOTS: usize = 8;
@@ -23,6 +28,8 @@ pub const CLOSE_REPLACED: u16 = 4001;
 pub const CLOSE_FULL: u16 = 4002;
 /// Close code: none of the viewer's keys belong to a team.
 pub const CLOSE_UNKNOWN: u16 = 4003;
+/// Close code: this idle team made room for another.
+pub const CLOSE_IDLE: u16 = 4004;
 
 const NAME_PREFIX: &str = "name.";
 pub const MAX_NAME_CHARS: usize = 24;
@@ -63,7 +70,11 @@ pub struct Join {
     /// iRacing's `TeamID`. Zero outside team sessions, where the driver is their own team.
     pub team_id: i64,
     pub team_name: String,
+    /// The driver's `id` here is iRacing's `UserID`.
     pub driver: Driver,
+    /// The client's own random secret, in hex. Only the same client can replace a connection, so
+    /// someone posing as this driver shows up as a second one instead.
+    pub device: String,
 }
 
 impl Join {
@@ -74,13 +85,15 @@ impl Join {
 
     pub fn decode(text: &str) -> Option<Self> {
         let join: Self = serde_json::from_str(&decode(text, JOIN_PREFIX)?).ok()?;
-        (label_ok(&join.team_name) && label_ok(&join.driver.name)).then_some(join)
+        let ok =
+            label_ok(&join.team_name) && label_ok(&join.driver.name) && is_device(&join.device);
+        ok.then_some(join)
     }
 
     /// The team's ID in the hub.
     pub fn team(&self) -> String {
         match self.team_id {
-            0 => format!("solo-{}", self.driver.id),
+            0 => format!("{SOLO_PREFIX}{}", self.driver.id),
             id => id.to_string(),
         }
     }
@@ -88,7 +101,7 @@ impl Join {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Driver {
-    /// iRacing's `UserID`.
+    /// The client's [`public_id`](crate::access::public_id), except in a [`Join`].
     pub id: i64,
     pub name: String,
     pub in_car: bool,
@@ -175,11 +188,22 @@ impl Update {
         let amount_ok = |amount: f32| (0.0..=1000.0).contains(&amount);
         label_ok(&self.car)
             && label_ok(&self.driver)
+            && self.lap <= MAX_LAP
             && self.fuel.is_none_or(amount_ok)
             && self.laps.iter().all(|lap| amount_ok(lap.used))
             && self.race.is_none_or(|race| race.is_valid())
             && self.lap_time.is_none_or(|time| (1.0..=1e5).contains(&time))
             && self.tank.is_none_or(|tank| tank >= 1.0 && amount_ok(tank))
+    }
+}
+
+impl Update {
+    /// The laps worth saving. The rest are made up, or came too many at once.
+    pub fn laps_to_save(&self) -> impl Iterator<Item = &LapUse> {
+        self.laps
+            .iter()
+            .filter(|lap| (1..=self.lap).contains(&lap.lap))
+            .take(MAX_LAPS_PER_MESSAGE)
     }
 }
 
@@ -260,6 +284,7 @@ mod tests {
                 name: "José Núñez".into(),
                 in_car: false,
             },
+            device: "0a".repeat(32),
         };
         let good = join(123456, "Łódź Racing - Team Black  000");
         assert_eq!(Join::decode(&good.encode()), Some(good.clone()));
@@ -271,6 +296,37 @@ mod tests {
             assert_eq!(Join::decode(&join(1, bad).encode()), None, "{bad:?}");
         }
         assert_eq!(Join::decode("join.7b7d"), None);
+        let no_secret = Join {
+            device: String::new(),
+            ..good
+        };
+        assert_eq!(Join::decode(&no_secret.encode()), None);
+    }
+
+    #[test]
+    fn made_up_laps_are_not_saved() {
+        let mut update = Update {
+            reason: Reason::Lap,
+            car: "1-2-3".into(),
+            driver: "Ann".into(),
+            lap: 20,
+            fuel: None,
+            on_pit_road: false,
+            live: false,
+            laps: [-1, 0, 1, 20, 21, i32::MAX]
+                .map(|lap| LapUse { lap, used: 1.0 })
+                .into(),
+            race: None,
+            lap_time: None,
+            tank: None,
+        };
+        let saved: Vec<i32> = update.laps_to_save().map(|lap| lap.lap).collect();
+        assert_eq!(saved, [1, 20]);
+        update.laps = (1..=20).map(|lap| LapUse { lap, used: 1.0 }).collect();
+        assert_eq!(update.laps_to_save().count(), MAX_LAPS_PER_MESSAGE);
+        assert!(update.is_valid());
+        update.lap = i32::MAX;
+        assert!(!update.is_valid());
     }
 
     #[test]

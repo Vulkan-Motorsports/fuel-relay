@@ -4,15 +4,17 @@
 use std::error::Error;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use std::{env, fs, ptr, thread};
 
 use fuel_relay_client::client::{Client, OwnName};
+use fuel_relay_client::device;
 use fuel_relay_client::relay::{self, Relay};
 use fuel_relay_client::sim::{MAP_NAME, Sim};
 use fuel_relay_client::uploader::Uploader;
+use fuel_relay_core::access::public_id;
 use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
@@ -56,16 +58,27 @@ fn run() -> Result<(), Box<dyn Error>> {
         return Err("Fuel Relay is already running".into());
     }
 
-    let name_path = PathBuf::from(env::var("APPDATA")?).join("FuelRelay/name.txt");
+    let folder = PathBuf::from(env::var("APPDATA")?).join("FuelRelay");
+    let name_path = folder.join("name.txt");
+    let device = device::load(&folder, &relay.host)?;
+    let tag = public_id(&device) % 1000;
     let mut saved_name = load_name(&name_path);
-    let mut client = Client::new(Uploader::start(relay.clone()), solo, saved_name.clone());
-    println!("Fuel Relay. Leave this open, and press Enter to open your team's page.");
-    let enter = watch_enter();
+    let uploader = Uploader::start(relay.clone());
+    let mut client = Client::new(uploader, device, solo, saved_name.clone());
+    println!("Fuel Relay. Leave this open.");
+    println!("In a team session it sends your iRacing name, user ID, team and fuel to");
+    println!(
+        "{}, where anyone with your team's link can see them.",
+        relay.host
+    );
+    println!("Press Enter to open your team's page, or type c and Enter to copy its link.");
+    println!();
+    let typed = watch_input();
 
     let mut sim = Sim::new(MAP_NAME);
     let start = Instant::now();
     let mut shown = String::new();
-    let mut announced = String::new();
+    let mut announced = None;
     loop {
         let now = start.elapsed();
         let frame = sim.poll(now);
@@ -79,24 +92,35 @@ fn run() -> Result<(), Box<dyn Error>> {
                 let _ = save_name(&name_path, name);
             }
         }
-        let pressed = enter.try_iter().count() > 0;
+        let typed = typed.try_iter().last();
         if let Some((team, key)) = client.team() {
-            let link = relay.team_link(key);
-            if link != announced {
-                println!("\r{:<LINE_WIDTH$}", format!("Online as {team}. Team link:"));
-                println!("{link}");
-                announced = link;
+            // Not the link itself, because people stream and share their screens.
+            if announced.as_deref() != Some(key) {
+                say(&format!("Online as {team}. Your number is #{tag:03}"));
+                announced = Some(key.to_owned());
                 shown.clear();
             }
-            if pressed {
-                let name = saved_name.as_ref().map(|own| own.name.as_str());
-                open_page(&name.map_or(announced.clone(), |name| relay.own_link(key, name)));
+            match typed.as_deref().map(str::trim) {
+                Some("") => {
+                    let name = saved_name.as_ref().map(|own| own.name.as_str());
+                    let link = relay.team_link(key);
+                    open_page(&name.map_or(link, |name| relay.own_link(key, name)));
+                }
+                Some("c" | "C") => {
+                    say(match copy(&relay.team_link(key)) {
+                        Ok(()) => "Link copied. Share it only with your team",
+                        Err(_) => "The link couldn't be copied. Try again",
+                    });
+                    shown.clear();
+                }
+                _ => {}
             }
         }
 
         let status: String = client
             .status(now, sim_running)
             .chars()
+            .filter(|c| !c.is_control())
             .take(LINE_WIDTH)
             .collect();
         if status != shown {
@@ -118,16 +142,34 @@ fn already_running() -> bool {
     }
 }
 
-fn watch_enter() -> mpsc::Receiver<()> {
-    let (sender, enter) = mpsc::channel();
+/// Prints a line that stays, over the status line.
+fn say(text: &str) {
+    println!("\r{text:<LINE_WIDTH$}");
+}
+
+fn watch_input() -> mpsc::Receiver<String> {
+    let (sender, typed) = mpsc::channel();
     thread::spawn(move || {
-        for _ in io::stdin().lines().map_while(Result::ok) {
-            if sender.send(()).is_err() {
+        for line in io::stdin().lines().map_while(Result::ok) {
+            if sender.send(line).is_err() {
                 return;
             }
         }
     });
-    enter
+    typed
+}
+
+/// Hands the text to Windows' own `clip` tool.
+fn copy(text: &str) -> Result<(), Box<dyn Error>> {
+    let clip = PathBuf::from(env::var("SystemRoot")?).join("System32/clip.exe");
+    let mut clip = Command::new(clip).stdin(Stdio::piped()).spawn()?;
+    if let Some(mut input) = clip.stdin.take() {
+        input.write_all(text.as_bytes())?;
+    }
+    clip.wait()?
+        .success()
+        .then_some(())
+        .ok_or("clip failed".into())
 }
 
 fn open_page(link: &str) {

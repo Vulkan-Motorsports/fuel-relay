@@ -6,9 +6,13 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use fuel_relay_core::protocol::{FromClient, Join, PUBLISH_PATH, SUBPROTOCOL, ToClient};
+use fuel_relay_core::access::is_key;
+use fuel_relay_core::protocol::{
+    CLOSE_REPLACED, FromClient, Join, PUBLISH_PATH, SUBPROTOCOL, ToClient,
+};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::handshake::HandshakeError;
+use tungstenite::protocol::WebSocketConfig;
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Error, Message, WebSocket};
 
@@ -20,6 +24,8 @@ const LISTEN: Duration = Duration::from_millis(200);
 /// Pings show that the connection still works. Cloudflare answers them without counting them.
 const PING_EVERY: Duration = Duration::from_secs(30);
 const SILENT_FOR: Duration = Duration::from_secs(45);
+/// Far more than the relay ever sends.
+const MAX_ANSWER_BYTES: usize = 64 * 1024;
 
 type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 
@@ -142,11 +148,30 @@ impl Connection {
         };
         self.last_heard = Instant::now();
         match message {
-            Message::Text(text) => serde_json::from_str(&text).map(Some).map_err(failure),
+            Message::Text(text) => understand(&text).map(Some),
+            Message::Close(Some(frame)) if u16::from(frame.code) == CLOSE_REPLACED => {
+                // Coming straight back would only throw the other one out again.
+                Err(Failure {
+                    message: "this app connected again somewhere else".into(),
+                    refused: true,
+                })
+            }
             Message::Close(_) => Err(failure("the relay closed the connection")),
             _ => Ok(None),
         }
     }
+}
+
+/// The link and the screen are built from what the relay says, so accept only what it should say.
+fn understand(text: &str) -> Result<ToClient, Failure> {
+    match serde_json::from_str(text) {
+        Ok(ToClient::Joined { key }) if !is_key(&key) => {}
+        Ok(message) => return Ok(message),
+        Err(_) => {}
+    }
+    Err(failure(
+        "the relay sent something this app doesn't understand",
+    ))
 }
 
 /// Says goodbye, so the page shows it straight away.
@@ -174,7 +199,10 @@ fn connect(relay: &Relay, join: &Join) -> Result<Connection, Failure> {
         "Sec-WebSocket-Protocol",
         protocols.parse().map_err(failure)?,
     );
-    match tungstenite::client_tls(request, open(relay)?) {
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_ANSWER_BYTES))
+        .max_frame_size(Some(MAX_ANSWER_BYTES));
+    match tungstenite::client_tls_with_config(request, open(relay)?, Some(config), None) {
         Ok((socket, _)) => {
             // Not through a cloned handle, because on Windows each handle has its own timeout.
             let stream = match socket.get_ref() {
@@ -192,7 +220,7 @@ fn connect(relay: &Relay, join: &Join) -> Result<Connection, Failure> {
         Err(HandshakeError::Failure(Error::Http(response))) => {
             let message = match response.status().as_u16() {
                 400 => "the relay needs a newer Fuel Relay app".into(),
-                429 => "the relay is refusing connections for now".into(),
+                429 => "the relay is full or busy, trying again in 2 minutes".into(),
                 status => format!("the relay answered with error {status}"),
             };
             Err(Failure {
@@ -226,5 +254,29 @@ fn failure(error: impl ToString) -> Failure {
     Failure {
         message: error.to_string(),
         refused: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_proper_answers_are_understood() {
+        let key = "0a".repeat(24);
+        let joined = |key: &str| serde_json::to_string(&ToClient::Joined { key: key.into() });
+        assert_eq!(
+            understand(&joined(&key).unwrap()),
+            Ok(ToClient::Joined { key })
+        );
+        assert_eq!(understand(r#"{"picked":true}"#), Ok(ToClient::Picked(true)));
+        for bad in [
+            joined("\u{1b}[2J\" --flag").unwrap(),
+            joined("").unwrap(),
+            "{\"\u{1b}[2J\":1}".into(),
+        ] {
+            let error = understand(&bad).unwrap_err();
+            assert!(!error.message.contains('\u{1b}'));
+        }
     }
 }

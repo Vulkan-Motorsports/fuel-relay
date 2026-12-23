@@ -183,9 +183,10 @@ dependencies = [
 
 [[package]]
 name = "fuel-relay-client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fuel-relay-core",
+ "getrandom 0.4.4",
  "serde_json",
  "tungstenite",
  "windows-sys 0.61.2",
@@ -193,15 +194,16 @@ dependencies = [
 
 [[package]]
 name = "fuel-relay-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
 name = "fuel-relay-tools"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fuel-relay-core",
  "serde_json",
@@ -210,7 +212,7 @@ dependencies = [
 
 [[package]]
 name = "fuel-relay-worker"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fuel-relay-core",
  "getrandom 0.4.4",
@@ -826,6 +828,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha2"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "digest",
+]
+
+[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -910,7 +923,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

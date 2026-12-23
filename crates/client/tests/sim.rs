@@ -5,9 +5,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use fuel_relay_client::client::Client;
+use fuel_relay_client::device::new_secret;
 use fuel_relay_client::relay::Relay;
 use fuel_relay_client::sim::{Frame, Sim};
 use fuel_relay_client::uploader::Uploader;
+use fuel_relay_core::access::public_id;
 use fuel_relay_core::protocol::{
     CarState, Packet, Pick, SUBPROTOCOL, TeamState, WATCH_PATH, encode_name,
 };
@@ -229,6 +231,8 @@ fn relay_url() -> String {
 
 /// One person's PC: iRacing and the app.
 struct Pc {
+    /// What stands for this PC on the page.
+    id: i64,
     sim: FakeSim,
     reader: Sim,
     client: Client,
@@ -243,10 +247,12 @@ impl Pc {
         sim.user = user;
         sim.team = team;
         let relay = Relay::parse(&relay_url()).unwrap();
+        let device = new_secret().unwrap();
         Self {
+            id: public_id(&device),
             sim,
             reader: Sim::new(&name),
-            client: Client::new(Uploader::start(relay), false, None),
+            client: Client::new(Uploader::start(relay), device, false, None),
             now: (0, 0.0, false),
         }
     }
@@ -402,7 +408,10 @@ fn a_driver_swap_follows_the_pick() {
     let mut page = Page::open(key);
     let drivers =
         |bob: &str, who: [bool; 2]| vec![("Alice".to_owned(), who[0]), (bob.to_owned(), who[1])];
-    assert_eq!(page.team(), (drivers("Driver 2", [true, false]), Some(1)));
+    assert_eq!(
+        page.team(),
+        (drivers("Driver 2", [true, false]), Some(alice.id))
+    );
     alice.now = (85, 23.0, true);
     run(&mut [&mut alice, &mut bob], started, 6.0);
     alice.now = (86, 16.0, true);
@@ -419,7 +428,7 @@ fn a_driver_swap_follows_the_pick() {
     }
     bob.now = (86, 100.0, true);
     run(&mut [&mut alice, &mut bob], started, 7.0);
-    assert_eq!(page.team(), (drivers("Bob", [false, true]), Some(1)));
+    assert_eq!(page.team(), (drivers("Bob", [false, true]), Some(alice.id)));
     // Alice is still the picked driver, so Bob's fuel isn't sent.
     let car = page.car();
     assert_eq!(
@@ -428,7 +437,7 @@ fn a_driver_swap_follows_the_pick() {
     );
 
     // Someone picks Bob. His fuel appears, worked out with the laps Alice drove.
-    page.pick(team, 2);
+    page.pick(team, bob.id);
     run(&mut [&mut alice, &mut bob], started, 2.0);
     let car = page.car();
     assert_eq!(
@@ -448,17 +457,17 @@ fn a_driver_swap_follows_the_pick() {
     assert_eq!((car.lap, car.last_lap), (88, Some(8.0)));
 
     // Picking someone who isn't driving stops the fuel.
-    page.pick(team, 1);
+    page.pick(team, alice.id);
     run(&mut [&mut alice, &mut bob], started, 2.0);
     assert!(!page.car().connected);
-    assert_eq!(page.team().1, Some(1));
+    assert_eq!(page.team().1, Some(alice.id));
 
     // The team is online until the last PC leaves.
     bob.sim.stop();
     let now = started.elapsed();
     bob.client.step(now, bob.reader.poll(now));
     run(&mut [&mut alice], started, 1.0);
-    assert_eq!(page.team(), (vec![("Alice".into(), false)], Some(1)));
+    assert_eq!(page.team(), (vec![("Alice".into(), false)], Some(alice.id)));
     alice.sim.stop();
     let now = started.elapsed();
     alice.client.step(now, alice.reader.poll(now));
