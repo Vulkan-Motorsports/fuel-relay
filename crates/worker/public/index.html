@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fuel Relay</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<header>
+  <h1>Fuel Relay</h1>
+  <p id="status" role="status"></p>
+  <label>Fuel in <select id="unit"><option value="L">litres</option><option value="gal">US gallons</option></select></label>
+  <button type="button" id="resume" hidden>Resume here</button>
+</header>
+<main id="teams"></main>
+<form id="settings">
+  <label>Your name <input id="name" autocomplete="nickname" maxlength="24" required></label>
+  <label>Team link <input id="key" placeholder="From the app" autocomplete="off" spellcheck="false" pattern="(.*#)?\s*[A-Za-z0-9\-]+\s*"></label>
+  <button>Save</button>
+  <button type="button" id="forget">Remove all teams</button>
+</form>
+</body>
+</html>

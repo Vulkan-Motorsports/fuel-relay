@@ -1,0 +1,35 @@
+:root { color-scheme: dark; --bg: #12161b; --panel: #1c222a; --line: #55606d; --text: #e8ecf0; --dim: #9aa5b1; --low: #ff9f43; }
+* { box-sizing: border-box; }
+html { min-height: 100%; background: var(--bg); }
+body { margin: 0 auto; padding: 1rem; max-width: 70rem; color: var(--text); font: 1rem/1.4 system-ui, sans-serif; }
+header, form, .slots, .drivers { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; }
+h1 { margin-right: auto; font-size: 1.25rem; }
+#status, .detail { color: var(--dim); }
+.paused #teams, .stale { opacity: .5; }
+section { margin: 1rem 0 2rem; }
+section h2 { margin: 0 0 .5rem; font-size: 1.1rem; }
+.slots { gap: .4rem; margin: 0 0 1rem; padding: 0; list-style: none; font-size: .875rem; }
+.slots li { padding: .1rem .6rem; border: 1px solid var(--line); border-radius: 1rem; overflow-wrap: anywhere; }
+.slots .free { border-style: dashed; color: var(--dim); }
+.drivers { gap: .5rem; }
+.drivers button[aria-pressed=true] { border-color: var(--text); background: var(--text); color: var(--bg); }
+.drivers button:disabled { cursor: default; }
+.hint { margin: .5rem 0; color: var(--low); }
+.slots[hidden] { display: none; }
+.cars { margin: .75rem 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 17rem), 1fr)); gap: 1rem; }
+article { padding: 1rem; background: var(--panel); border-radius: .5rem; border-left: .3rem solid transparent; }
+article.low { border-color: var(--low); }
+article h3, article p { margin: 0; overflow-wrap: anywhere; }
+article h3 { font-size: 1rem; }
+.laps { font-size: 2.5rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+.low .laps { color: var(--low); }
+.laps small { font-size: 1rem; font-weight: 400; }
+.finish { font-weight: 600; }
+.averages { display: grid; grid-template-columns: repeat(4, 1fr); gap: .5rem; margin: .75rem 0 0; font-variant-numeric: tabular-nums; }
+.averages dt { color: var(--dim); font-size: .8rem; }
+.averages dd { margin: 0; }
+form { margin: 1rem 0; }
+label { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+input, button, select { padding: .5rem .75rem; border: 1px solid var(--line); border-radius: .3rem; background: var(--panel); color: var(--text); font: inherit; }
+button { cursor: pointer; }
+:focus-visible { outline: 2px solid var(--low); outline-offset: 2px; }

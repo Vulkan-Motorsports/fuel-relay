@@ -1,0 +1,12 @@
+[package]
+name = "fuel-relay-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dev-dependencies]
+fuel-relay-core.workspace = true
+serde_json.workspace = true
+tungstenite = "0.27"

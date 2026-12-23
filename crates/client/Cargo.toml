@@ -1,0 +1,24 @@
+[package]
+name = "fuel-relay-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "fuel-relay"
+path = "src/main.rs"
+
+[dependencies]
+fuel-relay-core.workspace = true
+serde_json.workspace = true
+tungstenite = { version = "0.27", features = ["native-tls"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
