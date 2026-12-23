@@ -222,6 +222,11 @@ fn follows_the_sim_as_it_starts_changes_and_stops() {
     assert!(reader.poll(second(15)).is_none());
 }
 
+/// `TEST_RELAY` runs these tests against a deployed relay. That uses a little of its allowance.
+fn relay_url() -> String {
+    std::env::var("TEST_RELAY").unwrap_or("http://127.0.0.1:8787".into())
+}
+
 /// One person's PC: iRacing and the app.
 struct Pc {
     sim: FakeSim,
@@ -237,7 +242,7 @@ impl Pc {
         let mut sim = FakeSim::start(&name, sub_session);
         sim.user = user;
         sim.team = team;
-        let relay = Relay::parse("http://127.0.0.1:8787").unwrap();
+        let relay = Relay::parse(&relay_url()).unwrap();
         Self {
             sim,
             reader: Sim::new(&name),
@@ -268,19 +273,22 @@ struct Page {
 
 impl Page {
     fn open(key: &str) -> Self {
-        let mut request = format!("ws://127.0.0.1:8787{WATCH_PATH}")
-            .into_client_request()
-            .unwrap();
+        // http becomes ws, and https becomes wss.
+        let url = relay_url().replacen("http", "ws", 1);
+        let mut request = format!("{url}{WATCH_PATH}").into_client_request().unwrap();
         let protocols = format!("{SUBPROTOCOL}, {}, {key}", encode_name("Client test"));
         request
             .headers_mut()
             .insert("Sec-WebSocket-Protocol", protocols.parse().unwrap());
-        let (mut socket, _) = tungstenite::connect(request).expect("is `npm run dev` running?");
-        if let MaybeTlsStream::Plain(stream) = socket.get_mut() {
-            stream
-                .set_read_timeout(Some(Duration::from_millis(300)))
-                .unwrap();
-        }
+        let (socket, _) = tungstenite::connect(request).expect("is `npm run dev` running?");
+        let stream = match socket.get_ref() {
+            MaybeTlsStream::Plain(stream) => stream,
+            MaybeTlsStream::NativeTls(stream) => stream.get_ref(),
+            _ => panic!("unknown connection type"),
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
         Self {
             socket,
             team: None,
