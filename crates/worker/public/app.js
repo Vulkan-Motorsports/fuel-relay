@@ -6,10 +6,11 @@ const GRACE_MS = 30_000;
 const CONNECT_GAP_MS = 10_000;
 const RETRY_MAX_MS = 5 * 60_000;
 const STALE_MS = 6 * 60_000;
-// These three match crates/core/src/protocol.rs.
+// These four match crates/core/src/protocol.rs.
 const TEAM_SLOTS = 8;
 const CLOSE_REPLACED = 4001;
 const CLOSE_FULL = 4002;
+const CLOSE_UNKNOWN = 4003;
 
 const $ = (id) => document.getElementById(id);
 const cars = new Map();
@@ -105,6 +106,7 @@ function connect() {
     socket = null;
     if (event.code === CLOSE_REPLACED) stopped = `${name} connected somewhere else`;
     else if (event.code === CLOSE_FULL) stopped = `All ${TEAM_SLOTS} slots are taken`;
+    else if (event.code === CLOSE_UNKNOWN) stopped = "This link doesn't work any more. Ask your team for a new one";
     else {
       retryIn(retryDelay);
       retryDelay = Math.min(retryDelay * 2, RETRY_MAX_MS);
@@ -207,12 +209,12 @@ function teamSection(id, teamName, connected) {
 function render() {
   const open = socket?.readyState === WebSocket.OPEN;
   document.body.classList.toggle("paused", !open);
-  const status = !keys.length ? "Open the link your team shared, or paste its viewer key below"
+  const status = !keys.length ? "Open the link your team shared, or create a team below"
     : !name ? "Enter your name to start"
     : stopped ? stopped
     : open ? (full.length ? `Connected. No free slot in ${full.join(", ")}` : "Connected")
     : !isLooking() ? "Paused. Click or point here to resume"
-    : retryTimer ? "Waiting to connect. If this lasts, check the key"
+    : retryTimer ? "Waiting to connect"
     : "Connecting";
   // Only touch the text when it changes, or screen readers repeat it every second.
   if ($("status").textContent !== status) $("status").textContent = status;
@@ -225,10 +227,66 @@ function render() {
   $("teams").replaceChildren(...sorted.map(([id, teamName]) => teamSection(id, teamName, open)));
 }
 
+// Accepts a whole link or just its key.
+const keyFromLink = (text) => text.slice(text.lastIndexOf("#") + 1).trim();
+
+// Asks for a team's keys and shows them as links. They can't be fetched again later.
+async function requestLinks(form, path, body) {
+  const button = form.querySelector("button");
+  button.disabled = true;
+  $("problem").textContent = "";
+  try {
+    const response = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) throw new Error(await response.text());
+    const team = await response.json();
+    form.reset();
+    $("links-title").textContent = `Links for ${team.name}`;
+    $("driver-link").value = `${location.origin}/#${team.driver_key}`;
+    $("viewer-link").value = `${location.origin}/#${team.viewer_key}`;
+    $("links").hidden = false;
+    $("links-title").focus();
+    save(name, [...keys, team.viewer_key]);
+  } catch (error) {
+    $("problem").textContent = error instanceof TypeError ? "Couldn't reach Fuel Relay. Try again" : error.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+
 $("name").value = name;
+$("create").addEventListener("submit", (event) => {
+  event.preventDefault();
+  requestLinks(event.target, "/api/teams", { name: $("team-name").value });
+});
+$("replace").addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (!confirm("Replace this team's links? The old ones stop working straight away.")) return;
+  requestLinks(event.target, "/api/teams/replace-keys", { key: keyFromLink($("old-link").value) });
+});
+for (const button of document.querySelectorAll("[data-copy]")) {
+  button.addEventListener("click", async () => {
+    const field = $(button.dataset.copy);
+    field.select();
+    try {
+      await navigator.clipboard.writeText(field.value);
+      button.textContent = "Copied";
+    } catch {
+      button.textContent = "Press Ctrl+C";
+    }
+    setTimeout(() => { button.textContent = "Copy"; }, 2000);
+  });
+}
+$("links-done").addEventListener("click", () => {
+  $("links").hidden = true;
+  $("driver-link").value = $("viewer-link").value = "";
+});
 $("settings").addEventListener("submit", (event) => {
   event.preventDefault();
-  const key = $("key").value.trim();
+  const key = keyFromLink($("key").value);
   save($("name").value, key ? [...keys, key] : keys);
   $("key").value = "";
 });

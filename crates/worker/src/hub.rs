@@ -6,12 +6,12 @@
 
 use std::cell::RefCell;
 
-use fuel_relay_core::access::Team;
+use fuel_relay_core::access::{hash_key, hex};
 use fuel_relay_core::budget::Budget;
 use fuel_relay_core::fuel::{LONG_WINDOW, RollingAverage};
 use fuel_relay_core::protocol::{
-    Ack, CLOSE_FULL, CLOSE_REPLACED, CarState, MAX_MESSAGE_BYTES, Packet, SUBPROTOCOL, TEAM_SLOTS,
-    Update, Watchers,
+    Ack, CLOSE_FULL, CLOSE_REPLACED, CLOSE_UNKNOWN, CarState, MAX_MESSAGE_BYTES, Packet,
+    SUBPROTOCOL, TEAM_SLOTS, TeamKeys, Update, Watchers,
 };
 use fuel_relay_core::publish::{MIN_GAP, Reason};
 use fuel_relay_core::race;
@@ -21,12 +21,17 @@ use worker::{
     WebSocket, WebSocketIncomingMessage, WebSocketPair, console_error, durable_object,
 };
 
-pub const ROLE_HEADER: &str = "x-fuel-relay-role";
+pub const VISITOR_HEADER: &str = "x-fuel-relay-visitor";
 
 const PUBLISHER: &str = "publisher";
 const VIEWER: &str = "viewer";
+const DAY_MS: u64 = 86_400_000;
 /// Cars and laps older than this are deleted.
-const KEEP_MS: u64 = 3 * 86_400_000;
+const KEEP_MS: u64 = 3 * DAY_MS;
+/// Teams nobody has connected to for this long make way for new ones.
+const KEEP_TEAM_MS: u64 = 30 * DAY_MS;
+/// Teams one address can create in a day.
+const MAX_CREATED: u64 = 3;
 /// Network delay can bunch messages up, so allow a few early ones before disconnecting.
 const EARLY_TOLERANCE_MS: u64 = 1_000;
 const MAX_EARLY: u32 = 5;
@@ -41,26 +46,19 @@ pub struct TeamRef {
     name: String,
 }
 
-impl From<&Team> for TeamRef {
-    fn from(team: &Team) -> Self {
-        Self {
-            id: team.id.clone(),
-            name: team.name.clone(),
-        }
-    }
-}
-
-/// What the Worker tells the hub about a new connection.
+/// What the Worker tells the hub about a request. Keys are already hashed.
 #[derive(Serialize, Deserialize)]
 pub struct Visitor {
     pub ip: String,
-    pub role: Role,
+    pub ask: Ask,
 }
 
 #[derive(Serialize, Deserialize)]
-pub enum Role {
-    Publisher(TeamRef),
-    Viewer { name: String, teams: Vec<TeamRef> },
+pub enum Ask {
+    Publish { keys: Vec<String> },
+    Watch { name: String, keys: Vec<String> },
+    Create { name: String },
+    ReplaceKeys { key: String },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -98,6 +96,11 @@ struct BlockedRow {
 }
 
 #[derive(Deserialize)]
+struct CountRow {
+    count: u64,
+}
+
+#[derive(Deserialize)]
 struct UsedRow<T> {
     used: T,
 }
@@ -107,10 +110,11 @@ pub struct Hub {
     state: State,
     sql: SqlStorage,
     budget: RefCell<Budget>,
+    max_teams: u64,
 }
 
 impl DurableObject for Hub {
-    fn new(state: State, _env: Env) -> Self {
+    fn new(state: State, env: Env) -> Self {
         let sql = state.storage().sql();
         for table in [
             "CREATE TABLE IF NOT EXISTS budget (day INTEGER PRIMARY KEY, used INTEGER NOT NULL)",
@@ -120,9 +124,36 @@ impl DurableObject for Hub {
                 saved_at INTEGER NOT NULL, PRIMARY KEY (team, car, lap)) WITHOUT ROWID",
             "CREATE TABLE IF NOT EXISTS blocked (ip TEXT PRIMARY KEY, until INTEGER NOT NULL)
                 WITHOUT ROWID",
+            "CREATE TABLE IF NOT EXISTS teams (id TEXT PRIMARY KEY, name TEXT NOT NULL,
+                publish TEXT NOT NULL, view TEXT NOT NULL, last_used INTEGER NOT NULL)
+                WITHOUT ROWID",
+            "CREATE TABLE IF NOT EXISTS created (ip TEXT NOT NULL, at INTEGER NOT NULL)",
         ] {
             sql.exec(table, None).expect("create table");
         }
+
+        // Only `.dev.vars` sets this, so local tests have teams with known keys.
+        if let Ok(ids) = env.var("DEV_TEAMS") {
+            for id in ids.to_string().split(',') {
+                sql.exec(
+                    "INSERT INTO teams (id, name, publish, view, last_used) VALUES (?, ?, ?, ?, ?)
+                     ON CONFLICT DO NOTHING",
+                    vec![
+                        id.into(),
+                        id.into(),
+                        hash_key(&format!("{id}-publish")).into(),
+                        hash_key(&format!("{id}-view")).into(),
+                        integer(now_ms()),
+                    ],
+                )
+                .expect("add test team");
+            }
+        }
+        let max_teams = env
+            .var("MAX_TEAMS")
+            .ok()
+            .and_then(|max| max.to_string().parse().ok())
+            .expect("MAX_TEAMS is a number");
 
         let now = now_ms() / 1000;
         let saved = sql
@@ -145,14 +176,15 @@ impl DurableObject for Hub {
             state,
             sql,
             budget: RefCell::new(Budget::resume(now, saved + unsaved)),
+            max_teams,
         }
     }
 
     async fn fetch(&self, req: Request) -> Result<Response> {
-        let Some(visitor) = req.headers().get(ROLE_HEADER)? else {
-            return Response::error("Missing role", 400);
+        let Some(visitor) = req.headers().get(VISITOR_HEADER)? else {
+            return Response::error("Missing visitor", 400);
         };
-        let Visitor { ip, role } = serde_json::from_str(&visitor)?;
+        let Visitor { ip, ask } = serde_json::from_str(&visitor)?;
         let now = now_ms();
         self.budget.borrow_mut().connection(now / 1000);
         self.save_used(now, 1)?;
@@ -161,8 +193,13 @@ impl DurableObject for Hub {
         }
 
         let WebSocketPair { client, server } = WebSocketPair::new()?;
-        match role {
-            Role::Publisher(team) => {
+        match ask {
+            Ask::Create { name } => return self.create_team(&ip, &name, now),
+            Ask::ReplaceKeys { key } => return self.replace_keys(&key, now),
+            Ask::Publish { keys } => {
+                let Some(team) = self.find_teams(&keys, false, now)?.pop() else {
+                    return Response::error("Unknown key", 401);
+                };
                 let connected = self
                     .publishers()?
                     .iter()
@@ -185,7 +222,16 @@ impl DurableObject for Hub {
                     },
                 )?;
             }
-            Role::Viewer { name, teams } => self.admit(&server, ip, name, teams, now)?,
+            Ask::Watch { name, keys } => {
+                let teams = self.find_teams(&keys, true, now)?;
+                if teams.is_empty() {
+                    // A page can't read an HTTP error here, but it can read a close code.
+                    self.state.accept_websocket_with_tags(&server, &[VIEWER]);
+                    server.close(Some(CLOSE_UNKNOWN), Some("unknown key"))?;
+                } else {
+                    self.admit(&server, ip, name, teams, now)?;
+                }
+            }
         }
         let response = Response::from_websocket(client)?;
         response
@@ -221,6 +267,110 @@ impl DurableObject for Hub {
 }
 
 impl Hub {
+    fn create_team(&self, ip: &str, name: &str, now: u64) -> Result<Response> {
+        self.sql.exec(
+            "DELETE FROM created WHERE at < ?",
+            vec![integer(now.saturating_sub(DAY_MS))],
+        )?;
+        self.sql.exec(
+            "DELETE FROM teams WHERE last_used < ?",
+            vec![integer(now.saturating_sub(KEEP_TEAM_MS))],
+        )?;
+        let created = self.count(
+            "SELECT count(*) AS count FROM created WHERE ip = ?",
+            vec![ip.into()],
+        )?;
+        if created >= MAX_CREATED {
+            return Response::error("You've made enough teams today, try again tomorrow", 429);
+        }
+        if self.count("SELECT count(*) AS count FROM teams", vec![])? >= self.max_teams {
+            return Response::error("All team places are taken", 409);
+        }
+
+        let keys = new_keys(name)?;
+        self.sql.exec(
+            "INSERT INTO teams (id, name, publish, view, last_used) VALUES (?, ?, ?, ?, ?)",
+            vec![
+                random_hex::<8>()?.into(),
+                name.into(),
+                hash_key(&keys.driver_key).into(),
+                hash_key(&keys.viewer_key).into(),
+                integer(now),
+            ],
+        )?;
+        self.sql.exec(
+            "INSERT INTO created (ip, at) VALUES (?, ?)",
+            vec![ip.into(), integer(now)],
+        )?;
+        Response::from_json(&keys)
+    }
+
+    /// Gives a team new keys and disconnects everyone using the old ones.
+    fn replace_keys(&self, driver_key: &str, now: u64) -> Result<Response> {
+        let Some(team) = self.find_teams(&[driver_key.into()], false, now)?.pop() else {
+            return Response::error("That isn't a working driver link", 401);
+        };
+        let keys = new_keys(&team.name)?;
+        self.sql.exec(
+            "UPDATE teams SET publish = ?, view = ? WHERE id = ?",
+            vec![
+                hash_key(&keys.driver_key).into(),
+                hash_key(&keys.viewer_key).into(),
+                team.id.as_str().into(),
+            ],
+        )?;
+        for ws in self.state.get_websockets() {
+            let uses_team = match read_attachment::<Publisher>(&ws)? {
+                Some(publisher) => publisher.team.id == team.id,
+                None => {
+                    read_attachment::<Viewer>(&ws)?.is_some_and(|viewer| viewer.watches(&team.id))
+                }
+            };
+            if uses_team {
+                self.leave(&ws)?;
+                write_attachment(&ws, &())?;
+                ws.close(Some(1000), Some("links replaced"))?;
+            }
+        }
+        Response::from_json(&keys)
+    }
+
+    /// The teams these hashed keys open. A driver key can also watch, so a driver needs only
+    /// one link.
+    fn find_teams(&self, keys: &[String], watching: bool, now: u64) -> Result<Vec<TeamRef>> {
+        let mut found: Vec<TeamRef> = Vec::new();
+        for key in keys {
+            let view = if watching { key.as_str() } else { "" };
+            let teams: Vec<TeamRef> = self
+                .sql
+                .exec(
+                    "SELECT id, name FROM teams WHERE publish = ? OR view = ?",
+                    vec![key.as_str().into(), view.into()],
+                )?
+                .to_array()?;
+            for team in teams {
+                // Once a day is enough, because writes are limited too.
+                self.sql.exec(
+                    "UPDATE teams SET last_used = ? WHERE id = ? AND last_used < ?",
+                    vec![
+                        integer(now),
+                        team.id.as_str().into(),
+                        integer(now.saturating_sub(DAY_MS)),
+                    ],
+                )?;
+                if found.iter().all(|other| other.id != team.id) {
+                    found.push(team);
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    fn count(&self, query: &str, values: Vec<SqlStorageValue>) -> Result<u64> {
+        let rows: Vec<CountRow> = self.sql.exec(query, values)?.to_array()?;
+        Ok(rows.first().map_or(0, |row| row.count))
+    }
+
     /// Gives a viewer a slot in each team that has one free.
     fn admit(
         &self,
@@ -642,6 +792,20 @@ fn log_error(event: &str, result: Result<()>) {
     if let Err(error) = result {
         console_error!("{event} handler failed: {error}");
     }
+}
+
+fn new_keys(name: &str) -> Result<TeamKeys> {
+    Ok(TeamKeys {
+        name: name.into(),
+        driver_key: random_hex::<24>()?,
+        viewer_key: random_hex::<24>()?,
+    })
+}
+
+fn random_hex<const BYTES: usize>() -> Result<String> {
+    let mut bytes = [0; BYTES];
+    getrandom::fill(&mut bytes).map_err(|error| worker::Error::RustError(error.to_string()))?;
+    Ok(hex(&bytes))
 }
 
 fn now_ms() -> u64 {

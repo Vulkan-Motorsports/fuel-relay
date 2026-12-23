@@ -23,6 +23,13 @@ article h3 { font-size: 1rem; }
 .averages { display: grid; grid-template-columns: repeat(4, 1fr); gap: .5rem; margin: .75rem 0 0; font-variant-numeric: tabular-nums; }
 .averages dt { color: var(--dim); font-size: .8rem; }
 .averages dd { margin: 0; }
+#links { padding: 1rem; background: var(--panel); border-radius: .5rem; }
+#links p { margin: .25rem 0 .75rem; }
+.link { display: flex; flex-wrap: wrap; gap: .5rem; }
+.link label { flex: 1 1 20rem; }
+.link input { flex: 1 1 12rem; min-width: 0; background: var(--bg); }
+form { margin: 1rem 0; }
+#problem { color: var(--low); }
 label { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
 input, button { padding: .5rem .75rem; border: 1px solid var(--line); border-radius: .3rem; background: var(--panel); color: var(--text); font: inherit; }
 button { cursor: pointer; }

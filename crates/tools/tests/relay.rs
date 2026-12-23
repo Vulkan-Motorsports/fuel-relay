@@ -1,12 +1,14 @@
-//! End-to-end checks against a running Worker, using the keys in `.dev.vars.example`:
+//! End-to-end checks against a running Worker, using the teams in `.dev.vars.example`:
 //! `cargo test -p fuel-relay-tools -- --ignored`
 
+use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, SystemTime};
 
 use fuel_relay_core::protocol::{
-    Ack, CLOSE_FULL, CLOSE_REPLACED, CarState, LapUse, PUBLISH_PATH, Packet, SUBPROTOCOL,
-    TEAM_SLOTS, Update, WATCH_PATH, encode_name,
+    Ack, CLOSE_FULL, CLOSE_REPLACED, CLOSE_UNKNOWN, CREATE_PATH, CarState, LapUse, NewTeam,
+    PUBLISH_PATH, Packet, REPLACE_PATH, ReplaceKeys, SUBPROTOCOL, TEAM_SLOTS, TeamKeys, Update,
+    WATCH_PATH, encode_name,
 };
 use fuel_relay_core::publish::Reason;
 use fuel_relay_core::race::RaceLeft;
@@ -130,16 +132,97 @@ fn update(car: &str, driver: &str, reason: Reason) -> Update {
 #[test]
 #[ignore = "needs a running Worker"]
 fn wrong_keys_are_rejected() {
-    let name = encode_name("Guest");
     for (path, protocols, status) in [
         (PUBLISH_PATH, "nope".to_owned(), "401"),
         (PUBLISH_PATH, "dev-a-view".to_owned(), "401"),
-        (WATCH_PATH, format!("{name}, nope"), "401"),
         (WATCH_PATH, "dev-a-view".to_owned(), "400"),
     ] {
         let error = connect_from(&new_ip(), path, &protocols).unwrap_err();
         assert!(error.contains(status), "{path} {protocols}: {error}");
     }
+    let mut stranger = watch("Guest", "nope");
+    assert_eq!(close_code(&mut stranger), Some(CLOSE_UNKNOWN));
+}
+
+/// Returns the status and body.
+fn post(ip: &str, path: &str, content_type: &str, body: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(HOST).expect("is `npm run dev` running?");
+    write!(
+        stream,
+        "POST {path} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\
+         CF-Connecting-IP: {ip}\r\nContent-Type: {content_type}\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, body.to_owned())
+}
+
+fn create_team(ip: &str, name: &str) -> (u16, String) {
+    let body = serde_json::to_string(&NewTeam { name: name.into() }).unwrap();
+    post(ip, CREATE_PATH, "application/json", &body)
+}
+
+/// The JSON object in a body, which may be sent in chunks.
+fn team_keys(body: &str) -> TeamKeys {
+    let json = &body[body.find('{').unwrap()..=body.rfind('}').unwrap()];
+    serde_json::from_str(json).unwrap()
+}
+
+#[test]
+#[ignore = "needs a running Worker"]
+fn a_new_team_works_until_its_keys_are_replaced() {
+    let ip = new_ip();
+    let (status, body) = create_team(&ip, " Łódź Racing ");
+    assert_eq!(status, 200, "{body}");
+    let old = team_keys(&body);
+    assert_eq!(old.name, "Łódź Racing");
+
+    let mut viewer = watch("Zoë Ł", &old.viewer_key);
+    wait_for_watchers(&mut viewer, &["Zoë Ł"]);
+    let mut driver = drive(&old.driver_key);
+    send(&mut driver, &update("car-1", "Ann", Reason::StartedDriving));
+    assert_eq!(next_change(&mut viewer, "car-1").team_name, "Łódź Racing");
+    assert!(connect_from(&new_ip(), PUBLISH_PATH, &old.viewer_key).is_err());
+
+    // A viewer key can't replace anything.
+    let replace = |key: &str| {
+        let body = serde_json::to_string(&ReplaceKeys { key: key.into() }).unwrap();
+        post(&new_ip(), REPLACE_PATH, "application/json", &body)
+    };
+    assert_eq!(replace(&old.viewer_key).0, 401);
+    let (status, body) = replace(&old.driver_key);
+    assert_eq!(status, 200, "{body}");
+    let new = team_keys(&body);
+    assert_eq!(close_code(&mut viewer), Some(1000));
+    assert_eq!(close_code(&mut driver), Some(1000));
+    assert!(connect_from(&new_ip(), PUBLISH_PATH, &old.driver_key).is_err());
+    let mut stale = watch("Zoë Ł", &old.viewer_key);
+    assert_eq!(close_code(&mut stale), Some(CLOSE_UNKNOWN));
+
+    // The team keeps its cars.
+    let mut viewer = watch("Zoë Ł", &new.viewer_key);
+    assert_eq!(receive_packet(&mut viewer).unwrap().cars.len(), 1);
+    drive(&new.driver_key);
+}
+
+#[test]
+#[ignore = "needs a running Worker"]
+fn creating_teams_is_limited() {
+    let ip = new_ip();
+    for bad in ["", "  ", "a\nb", &"x".repeat(33)] {
+        assert_eq!(create_team(&ip, bad).0, 400, "{bad:?}");
+    }
+    let form = post(&new_ip(), CREATE_PATH, "text/plain", r#"{"name":"Sneaky"}"#);
+    assert_eq!(form.0, 415);
+
+    let ip = new_ip();
+    let statuses = [0; 4].map(|_| create_team(&ip, "Test").0);
+    assert_eq!(statuses, [200, 200, 200, 429]);
 }
 
 #[test]
@@ -250,7 +333,7 @@ fn slots_are_named_limited_and_freed() {
 
     // A full team doesn't stop someone watching their other team.
     let mut partly = watch("Partly", "dev-b-view, dev-c-view");
-    assert_eq!(receive_packet(&mut partly).unwrap().full, ["Dev C"]);
+    assert_eq!(receive_packet(&mut partly).unwrap().full, ["dev-c"]);
 
     // The same person in another tab takes over their own slot, even when the team is full.
     let mut second_tab = watch("mate 8", "dev-c-view");

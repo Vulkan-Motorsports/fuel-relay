@@ -1,15 +1,22 @@
-//! Limits connection attempts and checks team keys, then passes the WebSocket to the hub.
+//! Limits requests per address, then passes them to the hub, which knows the teams.
 //! Static files never reach this code.
 
 mod hub;
 
-use fuel_relay_core::access::Team;
-use fuel_relay_core::protocol::{PUBLISH_PATH, SUBPROTOCOL, WATCH_PATH, decode_name};
+use fuel_relay_core::access::hash_key;
+use fuel_relay_core::protocol::{
+    CREATE_PATH, MAX_TEAM_NAME_CHARS, NewTeam, PUBLISH_PATH, REPLACE_PATH, ReplaceKeys,
+    SUBPROTOCOL, WATCH_PATH, clean_name, decode_name,
+};
 use worker::{
     Context, Env, Headers, Method, Request, RequestInit, Response, Result, console_error, event,
 };
 
-use hub::{ROLE_HEADER, Role, TeamRef, Visitor};
+use hub::{Ask, VISITOR_HEADER, Visitor};
+
+/// Each key costs the hub a lookup.
+const MAX_KEYS: usize = 16;
+const MAX_BODY_BYTES: usize = 1024;
 
 /// Without this, a panic shows up in the logs only as "unreachable".
 #[event(start)]
@@ -18,65 +25,106 @@ fn start() {
 }
 
 #[event(fetch)]
-async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
+async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let path = req.path();
-    if path != PUBLISH_PATH && path != WATCH_PATH {
-        return Response::error("Not found", 404);
-    }
-    let is_websocket = req
-        .headers()
-        .get("Upgrade")?
-        .is_some_and(|upgrade| upgrade.eq_ignore_ascii_case("websocket"));
-    if !is_websocket {
+    let is_websocket = match path.as_str() {
+        PUBLISH_PATH | WATCH_PATH => true,
+        CREATE_PATH | REPLACE_PATH => false,
+        _ => return Response::error("Not found", 404),
+    };
+    if is_websocket && !header(&req, "Upgrade")?.eq_ignore_ascii_case("websocket") {
         return Response::error("Expected a WebSocket", 426);
+    }
+    if !is_websocket {
+        if req.method() != Method::Post {
+            return Response::error("Expected a POST", 405);
+        }
+        // Browsers won't let another site send this type here, so it can't make teams through
+        // our visitors.
+        if header(&req, "Content-Type")? != "application/json" {
+            return Response::error("Expected JSON", 415);
+        }
+        let length = header(&req, "Content-Length")?.parse::<usize>();
+        if !length.is_ok_and(|length| length <= MAX_BODY_BYTES) {
+            return Response::error("Too long", 413);
+        }
     }
 
     // Cloudflare sets this header itself, so a visitor can't fake it.
-    let ip = req.headers().get("CF-Connecting-IP")?.unwrap_or_default();
+    let ip = header(&req, "CF-Connecting-IP")?;
     let limiter = env.rate_limiter("CONNECTIONS")?;
     if !limiter.limit(ip.clone()).await?.success {
-        return Response::error("Too many connections, wait a minute", 429);
+        return Response::error("Too many tries, wait a minute", 429);
     }
 
-    let offered = req
-        .headers()
-        .get("Sec-WebSocket-Protocol")?
-        .unwrap_or_default();
-    let mut keys = offered.split(',').map(str::trim);
-    if keys.next() != Some(SUBPROTOCOL) {
-        return Response::error("Unknown protocol", 400);
-    }
-    let keys: Vec<&str> = keys.collect();
-    let teams: Vec<Team> = serde_json::from_str(&env.secret("TEAMS")?.to_string())?;
-
-    let role = if path == PUBLISH_PATH {
-        teams
+    let ask = if is_websocket {
+        let offered = header(&req, "Sec-WebSocket-Protocol")?;
+        let mut offered = offered.split(',').map(str::trim);
+        if offered.next() != Some(SUBPROTOCOL) {
+            return Response::error("Unknown protocol", 400);
+        }
+        let offered: Vec<&str> = offered.collect();
+        let name = offered.iter().find_map(|text| decode_name(text));
+        let keys = offered
             .iter()
-            .find(|team| keys.iter().any(|key| team.can_publish(key)))
-            .map(|team| Role::Publisher(TeamRef::from(team)))
-    } else {
-        let Some(name) = keys.iter().find_map(|text| decode_name(text)) else {
-            return Response::error("Name missing", 400);
-        };
-        let teams: Vec<TeamRef> = teams
-            .iter()
-            .filter(|team| keys.iter().any(|key| team.can_watch(key)))
-            .map(TeamRef::from)
+            .filter(|text| decode_name(text).is_none())
+            .take(MAX_KEYS)
+            .map(|key| hash_key(key))
             .collect();
-        (!teams.is_empty()).then_some(Role::Viewer { name, teams })
-    };
-    let Some(role) = role else {
-        return Response::error("Unknown key", 401);
+        match (path == PUBLISH_PATH, name) {
+            (true, _) => Ask::Publish { keys },
+            (false, Some(name)) => Ask::Watch { name, keys },
+            (false, None) => return Response::error("Name missing", 400),
+        }
+    } else {
+        let body = req.text().await?;
+        let ask = if path == CREATE_PATH {
+            serde_json::from_str::<NewTeam>(&body)
+                .ok()
+                .and_then(|team| clean_name(&team.name, MAX_TEAM_NAME_CHARS))
+                .map(|name| Ask::Create { name })
+        } else {
+            serde_json::from_str::<ReplaceKeys>(&body)
+                .ok()
+                .map(|replace| Ask::ReplaceKeys {
+                    key: hash_key(&replace.key),
+                })
+        };
+        match ask {
+            Some(ask) => ask,
+            None => return Response::error("That isn't valid", 400),
+        }
     };
 
-    // A new request, so nothing the caller sent can pose as a role.
+    // A new request, so nothing the caller sent can pose as a visitor we checked.
     let headers = Headers::new();
-    headers.set("Upgrade", "websocket")?;
-    headers.set(ROLE_HEADER, &serde_json::to_string(&Visitor { ip, role })?)?;
+    if is_websocket {
+        headers.set("Upgrade", "websocket")?;
+    }
+    headers.set(VISITOR_HEADER, &ascii_json(&Visitor { ip, ask })?)?;
     let mut init = RequestInit::new();
     init.with_method(Method::Get).with_headers(headers);
     env.durable_object("HUB")?
         .get_by_name("hub")?
         .fetch_with_request(Request::new_with_init("https://hub/", &init)?)
         .await
+}
+
+fn header(req: &Request, name: &str) -> Result<String> {
+    Ok(req.headers().get(name)?.unwrap_or_default())
+}
+
+/// Headers can't hold most non-English letters, so names need escaping.
+fn ascii_json(value: &impl serde::Serialize) -> Result<String> {
+    let mut text = String::new();
+    for c in serde_json::to_string(value)?.chars() {
+        if c.is_ascii() {
+            text.push(c);
+        } else {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                text.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    Ok(text)
 }

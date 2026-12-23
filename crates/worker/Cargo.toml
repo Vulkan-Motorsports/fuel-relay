@@ -11,6 +11,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 fuel-relay-core.workspace = true
+getrandom = { version = "0.4", features = ["wasm_js"] }
 serde.workspace = true
 serde_json.workspace = true
 # Named directly because the `durable_object` macro generates code that refers to it.

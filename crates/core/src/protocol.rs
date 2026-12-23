@@ -6,12 +6,17 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::access::hex;
 use crate::publish::Reason;
 use crate::race::RaceLeft;
 
 pub const SUBPROTOCOL: &str = "fuel-relay";
 pub const PUBLISH_PATH: &str = "/ws/publish";
 pub const WATCH_PATH: &str = "/ws/watch";
+/// POST a [`NewTeam`] to get its [`TeamKeys`].
+pub const CREATE_PATH: &str = "/api/teams";
+/// POST a [`ReplaceKeys`] to get new [`TeamKeys`] and turn off the old ones.
+pub const REPLACE_PATH: &str = "/api/teams/replace-keys";
 /// The hub closes a connection that sends a longer message.
 pub const MAX_MESSAGE_BYTES: usize = 4096;
 
@@ -21,14 +26,23 @@ pub const TEAM_SLOTS: usize = 8;
 pub const CLOSE_REPLACED: u16 = 4001;
 /// Close code: every team this viewer asked for is full.
 pub const CLOSE_FULL: u16 = 4002;
+/// Close code: none of the viewer's keys belong to a team.
+pub const CLOSE_UNKNOWN: u16 = 4003;
 
 const NAME_PREFIX: &str = "name.";
-const MAX_NAME_CHARS: usize = 24;
+pub const MAX_NAME_CHARS: usize = 24;
+pub const MAX_TEAM_NAME_CHARS: usize = 32;
+
+/// `None` if the name isn't fit to show.
+pub fn clean_name(name: &str, max_chars: usize) -> Option<String> {
+    let name = name.trim();
+    let length_ok = (1..=max_chars).contains(&name.chars().count());
+    (length_ok && !name.chars().any(char::is_control)).then(|| name.to_owned())
+}
 
 /// Hex, because the header allows only a few characters.
 pub fn encode_name(name: &str) -> String {
-    let hex: String = name.bytes().map(|byte| format!("{byte:02x}")).collect();
-    format!("{NAME_PREFIX}{hex}")
+    format!("{NAME_PREFIX}{}", hex(name.as_bytes()))
 }
 
 /// `None` if this isn't an encoded name, or the name isn't fit to show.
@@ -41,9 +55,26 @@ pub fn decode_name(text: &str) -> Option<String> {
         .step_by(2)
         .map(|start| u8::from_str_radix(&hex[start..start + 2], 16).ok())
         .collect::<Option<Vec<u8>>>()?;
-    let name = String::from_utf8(bytes).ok()?.trim().to_owned();
-    let length_ok = (1..=MAX_NAME_CHARS).contains(&name.chars().count());
-    (length_ok && !name.chars().any(char::is_control)).then_some(name)
+    clean_name(&String::from_utf8(bytes).ok()?, MAX_NAME_CHARS)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct NewTeam {
+    pub name: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ReplaceKeys {
+    /// The team's current driver key.
+    pub key: String,
+}
+
+/// Shown once. The hub keeps only hashes.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TeamKeys {
+    pub name: String,
+    pub driver_key: String,
+    pub viewer_key: String,
 }
 
 /// Fuel used on one clean lap.

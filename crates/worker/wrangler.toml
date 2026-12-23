@@ -17,6 +17,9 @@ class_name = "Hub"
 tag = "v1"
 new_sqlite_classes = ["Hub"]
 
+[vars]
+MAX_TEAMS = "12"
+
 [observability]
 enabled = true
 

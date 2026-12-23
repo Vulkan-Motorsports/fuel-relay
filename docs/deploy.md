@@ -23,42 +23,35 @@ cargo test -p fuel-relay-tools -p fuel-relay-client -- --ignored
 
 ## Deploy it
 
-1. Create keys for each team, from the repo root:
-
-   ```
-   cargo run --bin add-team -- vlkn "Vulkan Motorsports"
-   ```
-
-   This prints a driver key and a viewer key **once**. Save them somewhere safe. Only their hashes
-   go into `crates/worker/secrets.json`, which Git ignores. Keep that file: you need it to add
-   teams later, and Cloudflare won't show it to you again.
-
-2. Sign in to Cloudflare, from `crates/worker`:
+1. Sign in to Cloudflare, from `crates/worker`:
 
    ```
    npx wrangler login
    ```
 
-3. Deploy, from `crates/worker`:
+2. Deploy, from `crates/worker`:
 
    ```
    npm run deploy
    ```
 
-   This uploads the Worker, the hub, the viewer page and the team hashes together, and prints the
-   address. The hub is created on its first use.
+   This uploads the Worker, the hub and the viewer page, and prints the address. The hub is created
+   on its first use. A later deploy keeps the teams but briefly disconnects everyone.
 
-To add a team later, repeat steps 1 and 3.
+## Add a team
 
-## Share it
+Open the address, type a team name and press **Create team**. The page shows two links **once**:
 
-- **Drivers** get `fuel-relay.exe` and the driver link: `https://<address>/#<driver key>`. It also
-  works in a browser for watching, so give it only to drivers.
-- **Teammates** get a link: `https://<address>/#<viewer key>`. For several teams, separate the keys
-  with commas. They enter their name once, and the page remembers both. Each team has 8 slots.
+- **Driver link:** for drivers. They paste it into `fuel-relay.exe`. It also works in a browser for
+  watching, so give it only to drivers.
+- **Viewer link:** for everyone else. They open it, enter their name once, and the page remembers
+  both. Each team has 8 slots. Opening a second team's link adds that team.
 
-To replace a leaked key, remove the team's entry from `secrets.json`, add the team again and
-redeploy. A redeploy also disconnects everyone, so old connections don't stay open.
+If a link leaks, use **Replace a team's links** on the page with the current driver link. If the
+driver link is lost, create a new team.
+
+There is room for 12 teams. Change `MAX_TEAMS` in `wrangler.toml` and redeploy for more, but they all
+share one daily allowance.
 
 ## Driver app
 

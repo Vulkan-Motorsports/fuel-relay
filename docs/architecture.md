@@ -146,15 +146,19 @@ comes from iRacing and is shown beside the team name on the car.
 
 ### 6. Access and spam
 
-- Two long random keys per team: one to publish, one to view.
-- The Worker stores only hashes, as a secret, and rejects unknown keys before reaching the
-  hub. Otherwise strangers could use up the quota.
+- Two long random keys per team: one to publish, one to view. People only see them as a driver
+  link and a viewer link.
+- Anyone can create a team on the page and gets both links once. The hub stores only hashes, in
+  SQLite, so a new team needs no redeploy. The driver link can replace both links if one leaks.
+- Trade-off: the hub checks the keys, so a wrong one costs a hub request. The limit per address
+  bounds that, and the page stops retrying when its link is unknown.
 - The viewer link carries its key after the `#`, so it isn't sent in the page request. The
   page sends it in the `Sec-WebSocket-Protocol` header, the only one a browser can set.
 
 | Abuse | What stops it |
 |---|---|
 | Connecting over and over | 10 attempts per address per minute, refused before the hub |
+| Creating teams | 3 per address per day, 12 in total (`MAX_TEAMS`). When someone creates a team, teams unused for 30 days are removed |
 | Too many viewers | 8 slots per team |
 | Too many drivers' clients | 8 per team |
 | A client sending too fast, invalid data, or any message from a viewer | Disconnected, and the address is refused for 10 minutes |
@@ -202,7 +206,7 @@ without creating duplicates.
 crates/core/     message types and fuel maths; no I/O, runs everywhere
 crates/client/   Windows app: reader, lap tracking, upload
 crates/worker/   Worker, hub and static viewer page
-crates/tools/    team key generator and end-to-end tests
+crates/tools/    end-to-end tests
 ```
 
 The client uses the Windows TLS stack (`native-tls`), which avoids a C toolchain dependency.
