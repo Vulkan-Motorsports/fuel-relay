@@ -147,6 +147,7 @@ mod tests {
                     speed: if self.stop_left > 0 { 0.0 } else { 60.0 },
                     fuel: self.fuel,
                     lap_completed: self.laps,
+                    session_time: t as f64,
                     on_pit_road: self.stop_left > 0,
                 };
                 tracker.update(&sample);

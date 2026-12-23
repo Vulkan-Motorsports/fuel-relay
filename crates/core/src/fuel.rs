@@ -1,4 +1,4 @@
-//! Fuel use per lap, over rolling windows.
+//! Fuel use and lap time, averaged over rolling windows.
 
 use std::collections::VecDeque;
 
@@ -7,32 +7,44 @@ use crate::telemetry::Sample;
 
 /// Reacts quickly. Decides how many laps are left in the tank.
 pub const SHORT_WINDOW: usize = 3;
+/// In between. Only shown.
+pub const MIDDLE_WINDOW: usize = 5;
 /// Steadier. For planning further ahead.
 pub const LONG_WINDOW: usize = 10;
 
 /// A rise bigger than this between two samples means fuel was added.
 const REFUEL_STEP: f32 = 0.1;
 
-/// Fuel used on the most recent clean laps.
+/// Values from the most recent clean laps, such as fuel used.
 #[derive(Clone, Debug, Default)]
-pub struct RollingBurn {
+pub struct RollingAverage {
     laps: VecDeque<f32>,
 }
 
-impl RollingBurn {
-    pub fn push(&mut self, used: f32) {
-        if !(used.is_finite() && used > 0.0) {
+impl RollingAverage {
+    pub fn push(&mut self, value: f32) {
+        if !(value.is_finite() && value > 0.0) {
             return;
         }
         if self.laps.len() == LONG_WINDOW {
             self.laps.pop_front();
         }
-        self.laps.push_back(used);
+        self.laps.push_back(value);
+    }
+
+    /// The latest clean lap.
+    pub fn last(&self) -> Option<f32> {
+        self.laps.back().copied()
     }
 
     /// Average of the last [`SHORT_WINDOW`] laps, or of however many there are so far.
     pub fn short(&self) -> Option<f32> {
         self.average(SHORT_WINDOW)
+    }
+
+    /// Average of the last [`MIDDLE_WINDOW`] laps, or of however many there are so far.
+    pub fn middle(&self) -> Option<f32> {
+        self.average(MIDDLE_WINDOW)
     }
 
     /// Average of the last [`LONG_WINDOW`] laps, or of however many there are so far.
@@ -50,13 +62,15 @@ impl RollingBurn {
 /// Measures each lap from one change of `LapCompleted` to the next.
 #[derive(Debug, Default)]
 pub struct FuelTracker {
-    burn: RollingBurn,
+    burn: RollingAverage,
+    lap_time: RollingAverage,
     lap: Option<LapInProgress>,
 }
 
 #[derive(Debug)]
 struct LapInProgress {
     lap_completed: i32,
+    start_time: f64,
     start_fuel: f32,
     last_fuel: f32,
     /// False if the lap can't be used: joined part-way, touched pit road, or gained fuel.
@@ -83,10 +97,12 @@ impl FuelTracker {
             return None;
         }
         let used = lap.start_fuel - sample.fuel;
+        let time = (sample.session_time - lap.start_time) as f32;
         let usable = lap.clean && sample.lap_completed == lap.lap_completed + 1 && used > 0.0;
         *lap = LapInProgress::new(sample, !sample.on_pit_road);
         usable.then(|| {
             self.burn.push(used);
+            self.lap_time.push(time);
             LapUse {
                 lap: sample.lap_completed,
                 used,
@@ -94,8 +110,13 @@ impl FuelTracker {
         })
     }
 
-    pub fn burn(&self) -> &RollingBurn {
+    pub fn burn(&self) -> &RollingAverage {
         &self.burn
+    }
+
+    /// Average time of the recent clean laps, in seconds.
+    pub fn lap_time(&self) -> Option<f32> {
+        self.lap_time.long()
     }
 
     /// Laps left in the tank, from the short window. `None` until a clean lap is complete.
@@ -108,6 +129,7 @@ impl LapInProgress {
     fn new(sample: &Sample, clean: bool) -> Self {
         Self {
             lap_completed: sample.lap_completed,
+            start_time: sample.session_time,
             start_fuel: sample.fuel,
             last_fuel: sample.fuel,
             clean,
@@ -127,6 +149,7 @@ mod tests {
             speed: 60.0,
             fuel,
             lap_completed,
+            session_time: f64::from(lap_completed) * 90.0,
             on_pit_road: false,
         }
     }
@@ -148,7 +171,7 @@ mod tests {
 
     #[test]
     fn windows_roll_and_differ() {
-        let mut burn = RollingBurn::default();
+        let mut burn = RollingAverage::default();
         assert_eq!(burn.short(), None);
         burn.push(9.0);
         assert_close(burn.short(), 9.0);
@@ -156,7 +179,9 @@ mod tests {
         for used in [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0] {
             burn.push(used);
         }
+        assert_close(burn.last(), 3.0);
         assert_close(burn.short(), 3.0);
+        assert_close(burn.middle(), 2.6);
         assert_close(burn.long(), 2.3);
     }
 
@@ -166,6 +191,7 @@ mod tests {
         // The first lap was joined part-way, so only the second counts.
         assert_close(tracker.burn().short(), 2.5);
         assert_close(tracker.laps_left(25.0), 10.0);
+        assert_close(tracker.lap_time(), 90.0);
     }
 
     #[test]

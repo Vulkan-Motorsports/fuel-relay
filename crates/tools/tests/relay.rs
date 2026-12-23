@@ -9,6 +9,7 @@ use fuel_relay_core::protocol::{
     TEAM_SLOTS, Update, WATCH_PATH, encode_name,
 };
 use fuel_relay_core::publish::Reason;
+use fuel_relay_core::race::RaceLeft;
 use tungstenite::client::IntoClientRequest;
 use tungstenite::{Message, WebSocket};
 
@@ -120,6 +121,9 @@ fn update(car: &str, driver: &str, reason: Reason) -> Update {
         on_pit_road: false,
         live: false,
         laps: vec![],
+        race: None,
+        lap_time: None,
+        tank: None,
     }
 }
 
@@ -161,6 +165,13 @@ fn a_stint_reaches_only_the_right_viewers() {
         fuel: Some(8.0),
         live: true,
         laps: laps.map(|(lap, used)| LapUse { lap, used }).into(),
+        race: Some(RaceLeft {
+            time: Some(550.0),
+            laps: None,
+            into_lap: 0.0,
+        }),
+        lap_time: Some(100.0),
+        tank: Some(10.0),
         ..update(&car, "Alice", Reason::LowFuel)
     };
     let expected = Ack {
@@ -172,6 +183,16 @@ fn a_stint_reaches_only_the_right_viewers() {
     assert_eq!(state.short_average, Some(2.0));
     assert_eq!(state.long_average, Some(2.75));
     assert_eq!(state.laps_left, Some(4.0));
+    assert_eq!(
+        (state.last_lap, state.middle_average),
+        (Some(2.0), Some(2.75))
+    );
+    // Six laps and a spare at 2.75 a lap, minus the 8.0 in the tank.
+    assert_eq!(
+        (state.laps_to_go, state.fuel_to_add),
+        (Some(6.0), Some(11.25))
+    );
+    assert_eq!(state.stops, Some(2));
 
     // A live update isn't written to SQLite, but someone arriving now must still see it.
     let live = Update {

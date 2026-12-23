@@ -137,6 +137,15 @@ function age(ms) {
   return minutes < 60 ? `${minutes} min ago` : `${Math.floor(minutes / 60)} h ago`;
 }
 
+function finish(car) {
+  if (car.fuel_to_add == null) return "Finish: not known yet";
+  const laps = `Finish: ${number(car.laps_to_go, 1)} laps to go`;
+  if (car.fuel_to_add === 0) return `${laps}, no more fuel needed`;
+  const stops = car.stops == null ? "" : car.stops === 1 ? ", 1 stop" : `, ${car.stops} stops`;
+  // Rounded up, because rounding down could leave the car short.
+  return `${laps}, add ${number(Math.ceil(car.fuel_to_add * 10) / 10, 1)}${stops}`;
+}
+
 function carCard(car) {
   const old = Date.now() + clockOffset - car.updated_at;
   const node = element("article", "", "");
@@ -150,9 +159,25 @@ function carCard(car) {
     element("p", "detail", `${where}, ${age(old)}`),
     laps,
     element("p", "", `Fuel ${number(car.fuel, 1)}`),
-    element("p", "", `Per lap: ${number(car.short_average, 2)} (last 3), ${number(car.long_average, 2)} (last 10)`),
+    element("p", "finish", finish(car)),
+    averages(car),
   );
   return node;
+}
+
+function averages(car) {
+  const list = element("dl", "averages", "");
+  for (const [label, value] of [
+    ["Last lap", car.last_lap],
+    ["3 laps", car.short_average],
+    ["5 laps", car.middle_average],
+    ["10 laps", car.long_average],
+  ]) {
+    const item = element("div", "", "");
+    item.append(element("dt", "", label), element("dd", "", number(value, 2)));
+    list.append(item);
+  }
+  return list;
 }
 
 function teamSection(id, teamName, connected) {
@@ -182,7 +207,7 @@ function teamSection(id, teamName, connected) {
 function render() {
   const open = socket?.readyState === WebSocket.OPEN;
   document.body.classList.toggle("paused", !open);
-  const status = !keys.length ? "Add a viewer key to start"
+  const status = !keys.length ? "Open the link your team shared, or paste its viewer key below"
     : !name ? "Enter your name to start"
     : stopped ? stopped
     : open ? (full.length ? `Connected. No free slot in ${full.join(", ")}` : "Connected")

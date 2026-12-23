@@ -8,6 +8,7 @@ use std::ptr;
 use std::sync::atomic::{Ordering, fence};
 use std::time::Duration;
 
+use fuel_relay_core::race::RaceLeft;
 use fuel_relay_core::telemetry::Sample;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Memory::{
@@ -40,6 +41,13 @@ const VAR_NAME_LEN: usize = 32;
 const TYPE_BOOL: i32 = 1;
 const TYPE_INT: i32 = 2;
 const TYPE_FLOAT: i32 = 4;
+const TYPE_DOUBLE: i32 = 5;
+
+/// `irsdk_StateRacing`: from the green flag to the chequered flag. Practice counts too.
+const STATE_RACING: i32 = 4;
+/// iRacing's values for "no limit" are 32767 laps and a week.
+const UNLIMITED_LAPS: i32 = 32_767;
+const UNLIMITED_TIME: f64 = 500_000.0;
 
 /// Sanity limits, so odd data can't make us allocate a huge amount.
 const MAX_VARS: usize = 4096;
@@ -55,6 +63,7 @@ const REOPEN_EVERY: Duration = Duration::from_secs(1);
 pub struct Frame {
     pub sample: Sample,
     pub session_num: i32,
+    pub race: Option<RaceLeft>,
     pub session: Session,
 }
 
@@ -109,6 +118,11 @@ struct Vars {
     fuel: usize,
     lap_completed: usize,
     session_num: usize,
+    session_time: usize,
+    time_left: usize,
+    total_laps: usize,
+    state: usize,
+    into_lap: usize,
 }
 
 impl Reader {
@@ -147,9 +161,11 @@ impl Reader {
                     speed: f32::from_le_bytes(self.bytes(self.vars.speed)),
                     fuel: f32::from_le_bytes(self.bytes(self.vars.fuel)),
                     lap_completed: i32::from_le_bytes(self.bytes(self.vars.lap_completed)),
+                    session_time: f64::from_le_bytes(self.bytes(self.vars.session_time)),
                     on_pit_road: self.row[self.vars.on_pit_road] != 0,
                 },
                 session_num: i32::from_le_bytes(self.bytes(self.vars.session_num)),
+                race: self.race(),
                 session,
             });
         } else if now.saturating_sub(self.tick_changed) > FROZEN_AFTER {
@@ -158,8 +174,29 @@ impl Reader {
         Some(())
     }
 
-    fn bytes(&self, offset: usize) -> [u8; 4] {
-        [0, 1, 2, 3].map(|i| self.row[offset + i])
+    fn race(&self) -> Option<RaceLeft> {
+        if i32::from_le_bytes(self.bytes(self.vars.state)) != STATE_RACING {
+            return None;
+        }
+        let time = f64::from_le_bytes(self.bytes(self.vars.time_left));
+        let total_laps = i32::from_le_bytes(self.bytes(self.vars.total_laps));
+        let completed = i32::from_le_bytes(self.bytes(self.vars.lap_completed));
+        let into_lap = f32::from_le_bytes(self.bytes(self.vars.into_lap));
+        Some(RaceLeft {
+            time: (0.0..UNLIMITED_TIME).contains(&time).then_some(time as f32),
+            laps: (1..UNLIMITED_LAPS)
+                .contains(&total_laps)
+                .then(|| (total_laps - completed.max(0)).max(0)),
+            into_lap: if into_lap.is_finite() {
+                into_lap.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+        })
+    }
+
+    fn bytes<const N: usize>(&self, offset: usize) -> [u8; N] {
+        std::array::from_fn(|i| self.row[offset + i])
     }
 
     /// Copies the newest row, unless we already have it. The sim may be writing at the same
@@ -232,6 +269,11 @@ impl Vars {
             fuel: find("FuelLevel", TYPE_FLOAT, 4)?,
             lap_completed: find("LapCompleted", TYPE_INT, 4)?,
             session_num: find("SessionNum", TYPE_INT, 4)?,
+            session_time: find("SessionTime", TYPE_DOUBLE, 8)?,
+            time_left: find("SessionTimeRemain", TYPE_DOUBLE, 8)?,
+            total_laps: find("SessionLapsTotal", TYPE_INT, 4)?,
+            state: find("SessionState", TYPE_INT, 4)?,
+            into_lap: find("LapDistPct", TYPE_FLOAT, 4)?,
         })
     }
 }

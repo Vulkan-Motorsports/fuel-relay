@@ -11,6 +11,8 @@ pub struct Session {
     /// Whoever iRacing lists in this user's car. In a team race that can be a teammate.
     pub driver_id: i64,
     pub driver_name: String,
+    /// The most fuel this car may carry here, in the units of `FuelLevel`.
+    pub tank: Option<f32>,
 }
 
 impl Session {
@@ -21,6 +23,8 @@ impl Session {
         let mut car_idx = None;
         let mut in_own_car = false;
         let mut found = false;
+        let mut tank_size = 0.0;
+        let mut tank_share = 1.0;
         for line in text.lines() {
             if !line.starts_with([' ', '-']) {
                 section = line.trim_end().trim_end_matches(':');
@@ -33,7 +37,10 @@ impl Session {
             };
             let value = value.trim();
             let number = || value.parse::<i64>().unwrap_or_default();
+            let decimal = || value.parse::<f32>().unwrap_or_default();
             match (section, name) {
+                ("DriverInfo", "DriverCarFuelMaxLtr") => tank_size = decimal(),
+                ("DriverInfo", "DriverCarMaxFuelPct") => tank_share = decimal(),
                 ("WeekendInfo", "SubSessionID") => session.sub_session_id = number(),
                 ("WeekendInfo", "TeamRacing") => session.team_racing = number() != 0,
                 ("DriverInfo", "DriverCarIdx") => car_idx = Some(number()),
@@ -50,6 +57,8 @@ impl Session {
                 _ => {}
             }
         }
+        let tank = tank_size * tank_share;
+        session.tank = (1.0..=1000.0).contains(&tank).then_some(tank);
         found.then_some(session)
     }
 }
@@ -76,6 +85,8 @@ mod tests {
             "DriverInfo:",
             " DriverCarIdx: 7",
             " DriverUserID: 42",
+            " DriverCarFuelMaxLtr: 120.000",
+            " DriverCarMaxFuelPct: 0.500",
             " Drivers:",
             " - CarIdx: 6",
             "   UserName: Rival",
@@ -99,6 +110,7 @@ mod tests {
             team_id: 99,
             driver_id: 42,
             driver_name: "Zoë: O'Neil".into(),
+            tank: Some(60.0),
         };
         assert_eq!(Session::parse(&text), Some(expected));
         assert_eq!(Session::parse("WeekendInfo:\n SubSessionID: 1\n"), None);

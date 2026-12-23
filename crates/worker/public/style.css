@@ -19,6 +19,10 @@ article h3 { font-size: 1rem; }
 .laps { font-size: 2.5rem; font-weight: 700; font-variant-numeric: tabular-nums; }
 .low .laps { color: var(--low); }
 .laps small { font-size: 1rem; font-weight: 400; }
+.finish { font-weight: 600; }
+.averages { display: grid; grid-template-columns: repeat(4, 1fr); gap: .5rem; margin: .75rem 0 0; font-variant-numeric: tabular-nums; }
+.averages dt { color: var(--dim); font-size: .8rem; }
+.averages dd { margin: 0; }
 label { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
 input, button { padding: .5rem .75rem; border: 1px solid var(--line); border-radius: .3rem; background: var(--panel); color: var(--text); font: inherit; }
 button { cursor: pointer; }

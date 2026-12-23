@@ -163,6 +163,7 @@ mod tests {
         speed: 60.0,
         fuel: 50.0,
         lap_completed: 3,
+        session_time: 0.0,
         on_pit_road: false,
     };
     const WATCHING: Sample = Sample {

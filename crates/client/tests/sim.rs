@@ -24,7 +24,7 @@ const SESSION_LEN: usize = 4096;
 const ROWS: usize = 32 * 1024;
 const ROW_LEN: usize = 64;
 /// Name, SDK type and offset in the row.
-const VARS: [(&str, i32, usize); 7] = [
+const VARS: [(&str, i32, usize); 12] = [
     ("Speed", 4, 0),
     ("FuelLevel", 4, 4),
     ("LapCompleted", 2, 8),
@@ -32,6 +32,11 @@ const VARS: [(&str, i32, usize); 7] = [
     ("IsOnTrack", 1, 16),
     ("IsReplayPlaying", 1, 17),
     ("OnPitRoad", 1, 18),
+    ("SessionTime", 5, 24),
+    ("SessionTimeRemain", 5, 32),
+    ("SessionLapsTotal", 2, 40),
+    ("SessionState", 2, 44),
+    ("LapDistPct", 4, 48),
 ];
 
 struct FakeSim {
@@ -106,7 +111,8 @@ impl FakeSim {
     fn set_driver(&mut self, sub_session: u32, name: &str, id: u32) {
         let text = format!(
             "---\nWeekendInfo:\n SubSessionID: {sub_session}\n TeamRacing: 1\n\nDriverInfo:\n \
-             DriverCarIdx: 3\n DriverUserID: 1\n Drivers:\n - CarIdx: 3\n   UserName: {name}\n   \
+             DriverCarIdx: 3\n DriverUserID: 1\n DriverCarFuelMaxLtr: 60.0\n \
+             DriverCarMaxFuelPct: 1.0\n Drivers:\n - CarIdx: 3\n   UserName: {name}\n   \
              UserID: {id}\n   TeamID: 9\n...\n\0"
         );
         self.write(SESSION, text.as_bytes());
@@ -127,6 +133,11 @@ impl FakeSim {
         self.int(start + 8, lap);
         self.int(start + 12, 2);
         self.write(start + 16, &[u8::from(on_track), 0, 0]);
+        // 90-second laps, no lap limit, and always 880 seconds left.
+        self.write(start + 24, &(f64::from(lap) * 90.0).to_le_bytes());
+        self.write(start + 32, &880f64.to_le_bytes());
+        self.int(start + 40, 32_767);
+        self.int(start + 44, 4);
         self.int(48 + buffer * 16 + 4, start as i32);
         self.int(48 + buffer * 16, self.tick);
     }
@@ -153,6 +164,11 @@ fn values(frame: Option<Frame>) -> Option<(i32, f32, String)> {
     let sample = frame.sample;
     assert!(sample.is_driving() && sample.team_session && !sample.on_pit_road);
     assert_eq!((sample.speed, frame.session_num), (60.0, 2));
+    let race = frame.race.unwrap();
+    assert_eq!(
+        (race.time, race.laps, race.into_lap),
+        (Some(880.0), None, 0.0)
+    );
     Some((sample.lap_completed, sample.fuel, frame.session.driver_name))
 }
 
@@ -251,6 +267,10 @@ fn a_stint_reaches_a_viewer() {
     run(&mut sim, 33.0, 2, 46.0, true);
     let state = next();
     assert_eq!((state.lap, state.laps_left), (2, Some(23.0)));
+    assert_eq!(
+        (state.laps_to_go, state.fuel_to_add),
+        (Some(10.0), Some(0.0))
+    );
 
     run(&mut sim, 6.0, 2, 8.0, true);
     let state = next();
@@ -267,4 +287,6 @@ fn a_stint_reaches_a_viewer() {
         }
     };
     assert_eq!((last.fuel, last.live), (Some(8.0), false));
+    // Ten laps and a spare at 2.0 a lap, minus the 8.0 in the tank. Kept for the next driver.
+    assert_eq!((last.fuel_to_add, last.stops), (Some(14.0), Some(1)));
 }

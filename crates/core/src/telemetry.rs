@@ -15,6 +15,8 @@ pub struct Sample {
     pub fuel: f32,
     /// `LapCompleted`. The sim detects the finish line; we only watch this number change.
     pub lap_completed: i32,
+    /// `SessionTime`, in seconds.
+    pub session_time: f64,
     /// `OnPitRoad`.
     pub on_pit_road: bool,
 }

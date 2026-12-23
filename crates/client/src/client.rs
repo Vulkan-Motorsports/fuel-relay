@@ -5,6 +5,7 @@ use std::time::Duration;
 use fuel_relay_core::fuel::FuelTracker;
 use fuel_relay_core::protocol::{LapUse, Update};
 use fuel_relay_core::publish::{MIN_GAP, PublishGate, Reason};
+use fuel_relay_core::race::RaceLeft;
 use fuel_relay_core::telemetry::Sample;
 
 use crate::sim::Frame;
@@ -25,6 +26,7 @@ const NOT_DRIVING: Sample = Sample {
     speed: 0.0,
     fuel: 0.0,
     lap_completed: 0,
+    session_time: 0.0,
     on_pit_road: false,
 };
 
@@ -34,6 +36,8 @@ struct Stint {
     car: String,
     driver: String,
     sample: Sample,
+    race: Option<RaceLeft>,
+    tank: Option<f32>,
 }
 
 pub struct Client {
@@ -132,6 +136,8 @@ impl Client {
             car,
             driver: shorten(driver),
             sample,
+            race: frame.race,
+            tank: session.tank,
         });
     }
 
@@ -148,6 +154,9 @@ impl Client {
             on_pit_road: sample.on_pit_road,
             live: self.gate.is_live(),
             laps: laps.copied().collect(),
+            race: stint.race.filter(|_| reason != Reason::StoppedDriving),
+            lap_time: self.tracker.lap_time().filter(|time| *time >= 1.0),
+            tank: stint.tank,
         };
         self.last_reason = reason;
         self.in_flight = Some(update.car.clone());
@@ -286,6 +295,7 @@ mod tests {
                 ..NOT_DRIVING
             },
             session_num: 0,
+            race: None,
             session: Session {
                 sub_session_id: 7,
                 team_racing: true,
@@ -293,6 +303,7 @@ mod tests {
                 team_id: 9,
                 driver_id: 1,
                 driver_name: "Alice".into(),
+                tank: None,
             },
         }
     }

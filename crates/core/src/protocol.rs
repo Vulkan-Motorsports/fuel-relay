@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::publish::Reason;
+use crate::race::RaceLeft;
 
 pub const SUBPROTOCOL: &str = "fuel-relay";
 pub const PUBLISH_PATH: &str = "/ws/publish";
@@ -68,6 +69,12 @@ pub struct Update {
     /// Clean laps the hub hasn't acknowledged yet. Resending one is harmless.
     #[serde(default)]
     pub laps: Vec<LapUse>,
+    /// Missing before the start, after the finish, and when the driver has left the car.
+    pub race: Option<RaceLeft>,
+    /// This driver's average, in seconds.
+    pub lap_time: Option<f32>,
+    /// The most fuel this car may carry.
+    pub tank: Option<f32>,
 }
 
 impl Update {
@@ -78,6 +85,9 @@ impl Update {
             && text_ok(&self.driver)
             && self.fuel.is_none_or(amount_ok)
             && self.laps.iter().all(|lap| amount_ok(lap.used))
+            && self.race.is_none_or(|race| race.is_valid())
+            && self.lap_time.is_none_or(|time| (1.0..=1e5).contains(&time))
+            && self.tank.is_none_or(|tank| tank >= 1.0 && amount_ok(tank))
     }
 }
 
@@ -122,10 +132,21 @@ pub struct CarState {
     /// Last known level.
     pub fuel: Option<f32>,
     pub on_pit_road: bool,
-    /// Fuel per lap over the last 3 and last 10 clean laps.
+    /// Fuel used on the last clean lap, then averages over the last 3, 5 and 10.
+    pub last_lap: Option<f32>,
     pub short_average: Option<f32>,
+    pub middle_average: Option<f32>,
     pub long_average: Option<f32>,
+    /// Laps the fuel in the tank will last.
     pub laps_left: Option<f32>,
+    pub lap_time: Option<f32>,
+    pub tank: Option<f32>,
+    /// Laps to the finish.
+    pub laps_to_go: Option<f32>,
+    /// Fuel to add over the rest of the race, a spare lap included.
+    pub fuel_to_add: Option<f32>,
+    /// The fewest stops that can add it.
+    pub stops: Option<u32>,
     pub updated_at: u64,
 }
 

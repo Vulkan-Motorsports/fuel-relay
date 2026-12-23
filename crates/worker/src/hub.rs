@@ -8,12 +8,13 @@ use std::cell::RefCell;
 
 use fuel_relay_core::access::Team;
 use fuel_relay_core::budget::Budget;
-use fuel_relay_core::fuel::{LONG_WINDOW, RollingBurn};
+use fuel_relay_core::fuel::{LONG_WINDOW, RollingAverage};
 use fuel_relay_core::protocol::{
     Ack, CLOSE_FULL, CLOSE_REPLACED, CarState, MAX_MESSAGE_BYTES, Packet, SUBPROTOCOL, TEAM_SLOTS,
     Update, Watchers,
 };
 use fuel_relay_core::publish::{MIN_GAP, Reason};
+use fuel_relay_core::race;
 use serde::{Deserialize, Serialize};
 use worker::{
     Date, DurableObject, Env, Request, Response, Result, SqlStorage, SqlStorageValue, State,
@@ -353,8 +354,22 @@ impl Hub {
             return Ok(None);
         }
         let burn = self.recent_burn(&team.id, &update.car)?;
-        let fuel = update.fuel.or(previous.and_then(|car| car.fuel));
+        // A driver who just got in, or is getting out, can't fill in everything yet.
+        let before = previous.as_ref();
+        let fuel = update.fuel.or(before.and_then(|car| car.fuel));
+        let lap_time = update.lap_time.or(before.and_then(|car| car.lap_time));
+        let tank = update.tank.or(before.and_then(|car| car.tank));
+        let laps_to_go = match update.race {
+            Some(race) => race.laps_to_go(lap_time),
+            None if leaving => before.and_then(|car| car.laps_to_go),
+            None => None,
+        };
         let short_average = burn.short();
+        let long_average = burn.long();
+        let fuel_to_add = laps_to_go
+            .zip(long_average)
+            .zip(fuel)
+            .map(|((laps, per_lap), fuel)| race::fuel_to_add(laps, per_lap, fuel));
         Ok(Some(CarState {
             team: team.id.clone(),
             team_name: team.name.clone(),
@@ -365,11 +380,20 @@ impl Hub {
             lap: update.lap,
             fuel,
             on_pit_road: update.on_pit_road,
+            last_lap: burn.last(),
             short_average,
-            long_average: burn.long(),
+            middle_average: burn.middle(),
+            long_average,
             laps_left: fuel
                 .zip(short_average)
                 .map(|(fuel, per_lap)| fuel / per_lap),
+            lap_time,
+            tank,
+            laps_to_go,
+            fuel_to_add,
+            stops: fuel_to_add
+                .zip(tank)
+                .map(|(add, tank)| race::stops(add, tank)),
             updated_at: now,
         }))
     }
@@ -525,7 +549,7 @@ impl Hub {
             .find(|state| state.team == team && state.car == car))
     }
 
-    fn recent_burn(&self, team: &str, car: &str) -> Result<RollingBurn> {
+    fn recent_burn(&self, team: &str, car: &str) -> Result<RollingAverage> {
         let rows: Vec<UsedRow<f32>> = self
             .sql
             .exec(
@@ -533,7 +557,7 @@ impl Hub {
                 vec![team.into(), car.into(), integer(LONG_WINDOW as u64)],
             )?
             .to_array()?;
-        let mut burn = RollingBurn::default();
+        let mut burn = RollingAverage::default();
         rows.iter().rev().for_each(|row| burn.push(row.used));
         Ok(burn)
     }

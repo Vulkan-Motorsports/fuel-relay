@@ -169,7 +169,7 @@ connection share one address, so a block affects all of them.
 
 **Telemetry:** `FuelLevel`, `FuelLevelPct`, `FuelUsePerHour`, `Lap`, `LapCompleted`,
 `LapDistPct`, `SessionNum`, `SessionState`, `SessionTime`, `SessionTimeRemain`,
-`SessionLapsRemainEx`, `SessionFlags`, `OnPitRoad`, `IsOnTrack`, `IsReplayPlaying`.
+`SessionLapsTotal`, `SessionFlags`, `OnPitRoad`, `IsOnTrack`, `IsReplayPlaying`.
 
 **Session YAML:** `SubSessionID`, `TeamID`, `TeamName`, `UserName`, `DriverCarIdx`,
 `DriverCarFuelMaxLtr`, `DriverCarMaxFuelPct`, `DriverCarFuelKgPerLtr`.
@@ -183,13 +183,14 @@ converting it needs `DriverCarFuelKgPerLtr`.
   sim detects the finish line, so we don't.
 - **Skipped laps:** any lap that touched pit road, gained fuel, included a tow or reset, or
   wasn't seen from start to finish. Caution laps are kept but flagged.
-- **Two rolling windows:** the last 3 clean laps and the last 10. There is no whole-race average.
+- **Rolling windows:** the last 3, 5 and 10 clean laps. There is no whole-race average.
 - **Laps left in tank:** level / 3-lap average.
-- **Shown:** last lap and both averages.
-- **Laps to the finish:** the session's lap count, or time remaining / average lap time,
-  rounded up, plus one for safety in timed races.
-- **Fuel to add:** laps to finish x 10-lap average + margin - level, capped by free tank space.
-  Usable tank is `DriverCarFuelMaxLtr` x `DriverCarMaxFuelPct` (to be confirmed live).
+- **Shown:** last clean lap and all three averages.
+- **Laps to the finish:** `SessionLapsTotal` minus `LapCompleted`, or `SessionTimeRemain` / average
+  time of the last 10 clean laps, rounded up to the line. If both limits exist, the nearer one.
+- **Fuel to add:** (laps to finish + 1 spare) x 10-lap average - level. It covers the rest of the
+  race, so it can take several stops. The hub works it out, so it survives driver swaps.
+- **Stops:** fuel to add / usable tank, rounded up. Usable tank is `DriverCarFuelMaxLtr` x `DriverCarMaxFuelPct` (to be confirmed live).
 
 Laps are stored under car + lap number. The car's ID is `SubSessionID`, `TeamID` and `SessionNum`,
 because laps start again from 1 in practice, qualifying and race. After a dropout the client can resend them
@@ -235,7 +236,7 @@ Cloudflare account.
 
 - That `IsOnTrack` switches cleanly between the two clients at a driver swap.
 - Whether `DriverCarFuelMaxLtr` already includes the session's fuel limit.
-- How `SessionLapsRemainEx` behaves in timed races.
+- That `SessionTimeRemain` counts down to the end of the race while `SessionState` is racing.
 - That `LapCompleted` goes up once per lap, and carries on counting after a driver swap.
 
 ## Sources
