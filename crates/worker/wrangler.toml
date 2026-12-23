@@ -19,3 +19,9 @@ new_sqlite_classes = ["Hub"]
 
 [observability]
 enabled = true
+
+# Connection attempts per address, per minute. Refused ones never reach the hub.
+[[ratelimits]]
+name = "CONNECTIONS"
+namespace_id = "1001"
+simple = { limit = 10, period = 60 }

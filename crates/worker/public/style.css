@@ -1,20 +1,25 @@
-:root { color-scheme: dark; --bg: #12161b; --panel: #1c222a; --text: #e8ecf0; --dim: #9aa5b1; --low: #ff9f43; }
+:root { color-scheme: dark; --bg: #12161b; --panel: #1c222a; --line: #55606d; --text: #e8ecf0; --dim: #9aa5b1; --low: #ff9f43; }
 * { box-sizing: border-box; }
 html { min-height: 100%; background: var(--bg); }
 body { margin: 0 auto; padding: 1rem; max-width: 70rem; color: var(--text); font: 1rem/1.4 system-ui, sans-serif; }
-header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 1rem; }
-h1 { font-size: 1.25rem; }
+header, form, .slots { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; }
+h1 { margin-right: auto; font-size: 1.25rem; }
 #status, .detail { color: var(--dim); }
-#cars { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 17rem), 1fr)); gap: 1rem; margin: 1rem 0 2rem; }
-.paused #cars, .stale { opacity: .5; }
+.paused #teams, .stale { opacity: .5; }
+section { margin: 1rem 0 2rem; }
+section h2 { margin: 0 0 .5rem; font-size: 1.1rem; }
+.slots { gap: .4rem; margin: 0 0 1rem; padding: 0; list-style: none; font-size: .875rem; }
+.slots li { padding: .1rem .6rem; border: 1px solid var(--line); border-radius: 1rem; overflow-wrap: anywhere; }
+.slots .free { border-style: dashed; color: var(--dim); }
+.cars { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 17rem), 1fr)); gap: 1rem; }
 article { padding: 1rem; background: var(--panel); border-radius: .5rem; border-left: .3rem solid transparent; }
 article.low { border-color: var(--low); }
-article h2, article p { margin: 0; overflow-wrap: anywhere; }
-article h2 { font-size: 1rem; }
+article h3, article p { margin: 0; overflow-wrap: anywhere; }
+article h3 { font-size: 1rem; }
 .laps { font-size: 2.5rem; font-weight: 700; font-variant-numeric: tabular-nums; }
 .low .laps { color: var(--low); }
 .laps small { font-size: 1rem; font-weight: 400; }
-form { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
-input, button { padding: .5rem .75rem; border: 1px solid #55606d; border-radius: .3rem; background: var(--panel); color: var(--text); font: inherit; }
+label { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+input, button { padding: .5rem .75rem; border: 1px solid var(--line); border-radius: .3rem; background: var(--panel); color: var(--text); font: inherit; }
 button { cursor: pointer; }
 :focus-visible { outline: 2px solid var(--low); outline-offset: 2px; }

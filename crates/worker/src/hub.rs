@@ -9,7 +9,10 @@ use std::cell::RefCell;
 use fuel_relay_core::access::Team;
 use fuel_relay_core::budget::Budget;
 use fuel_relay_core::fuel::{LONG_WINDOW, RollingBurn};
-use fuel_relay_core::protocol::{Ack, CarState, MAX_MESSAGE_BYTES, Packet, SUBPROTOCOL, Update};
+use fuel_relay_core::protocol::{
+    Ack, CLOSE_FULL, CLOSE_REPLACED, CarState, MAX_MESSAGE_BYTES, Packet, SUBPROTOCOL, TEAM_SLOTS,
+    Update, Watchers,
+};
 use fuel_relay_core::publish::{MIN_GAP, Reason};
 use serde::{Deserialize, Serialize};
 use worker::{
@@ -26,6 +29,10 @@ const KEEP_MS: u64 = 3 * 86_400_000;
 /// Network delay can bunch messages up, so allow a few early ones before disconnecting.
 const EARLY_TOLERANCE_MS: u64 = 1_000;
 const MAX_EARLY: u32 = 5;
+/// Drivers' clients each team can have connected at once.
+const MAX_PUBLISHERS: usize = 8;
+/// How long an address is refused after misbehaving.
+const BLOCK_MS: u64 = 10 * 60_000;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct TeamRef {
@@ -42,16 +49,35 @@ impl From<&Team> for TeamRef {
     }
 }
 
-/// What the Worker decided a connection may do.
+/// What the Worker tells the hub about a new connection.
+#[derive(Serialize, Deserialize)]
+pub struct Visitor {
+    pub ip: String,
+    pub role: Role,
+}
+
 #[derive(Serialize, Deserialize)]
 pub enum Role {
     Publisher(TeamRef),
-    /// The ids of the teams this viewer may see.
-    Viewer(Vec<String>),
+    Viewer { name: String, teams: Vec<TeamRef> },
+}
+
+#[derive(Serialize, Deserialize)]
+struct Viewer {
+    ip: String,
+    name: String,
+    teams: Vec<TeamRef>,
+}
+
+impl Viewer {
+    fn watches(&self, team: &str) -> bool {
+        self.teams.iter().any(|watched| watched.id == team)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
 struct Publisher {
+    ip: String,
     team: TeamRef,
     state: Option<CarState>,
     /// Messages counted in memory but not yet in SQLite.
@@ -63,6 +89,11 @@ struct Publisher {
 #[derive(Deserialize)]
 struct StateRow {
     state: String,
+}
+
+#[derive(Deserialize)]
+struct BlockedRow {
+    ip: String,
 }
 
 #[derive(Deserialize)]
@@ -86,6 +117,8 @@ impl DurableObject for Hub {
                 updated_at INTEGER NOT NULL, PRIMARY KEY (team, car)) WITHOUT ROWID",
             "CREATE TABLE IF NOT EXISTS laps (team TEXT, car TEXT, lap INTEGER, used REAL NOT NULL,
                 saved_at INTEGER NOT NULL, PRIMARY KEY (team, car, lap)) WITHOUT ROWID",
+            "CREATE TABLE IF NOT EXISTS blocked (ip TEXT PRIMARY KEY, until INTEGER NOT NULL)
+                WITHOUT ROWID",
         ] {
             sql.exec(table, None).expect("create table");
         }
@@ -103,7 +136,7 @@ impl DurableObject for Hub {
         let unsaved: u32 = state
             .get_websockets_with_tag(PUBLISHER)
             .iter()
-            .filter_map(|ws| read_publisher(ws).ok().flatten())
+            .filter_map(|ws| read_attachment::<Publisher>(ws).ok().flatten())
             .map(|publisher| publisher.unsaved)
             .sum();
 
@@ -115,21 +148,34 @@ impl DurableObject for Hub {
     }
 
     async fn fetch(&self, req: Request) -> Result<Response> {
-        let Some(role) = req.headers().get(ROLE_HEADER)? else {
+        let Some(visitor) = req.headers().get(ROLE_HEADER)? else {
             return Response::error("Missing role", 400);
         };
+        let Visitor { ip, role } = serde_json::from_str(&visitor)?;
         let now = now_ms();
         self.budget.borrow_mut().connection(now / 1000);
         self.save_used(now, 1)?;
+        if self.is_blocked(&ip, now)? {
+            return Response::error("Blocked for misbehaving, try again later", 429);
+        }
 
         let WebSocketPair { client, server } = WebSocketPair::new()?;
-        match serde_json::from_str(&role)? {
+        match role {
             Role::Publisher(team) => {
+                let connected = self
+                    .publishers()?
+                    .iter()
+                    .filter(|publisher| publisher.team.id == team.id)
+                    .count();
+                if connected >= MAX_PUBLISHERS {
+                    return Response::error("Too many drivers connected", 429);
+                }
                 self.delete_old(now)?;
                 self.state.accept_websocket_with_tags(&server, &[PUBLISHER]);
                 write_attachment(
                     &server,
                     &Publisher {
+                        ip,
                         team,
                         state: None,
                         unsaved: 0,
@@ -138,13 +184,7 @@ impl DurableObject for Hub {
                     },
                 )?;
             }
-            Role::Viewer(teams) => {
-                self.state.accept_websocket_with_tags(&server, &[VIEWER]);
-                write_attachment(&server, &teams)?;
-                let mut cars = self.all_cars()?;
-                cars.retain(|car| teams.contains(&car.team));
-                server.send(&Packet { now, cars })?;
-            }
+            Role::Viewer { name, teams } => self.admit(&server, ip, name, teams, now)?,
         }
         let response = Response::from_websocket(client)?;
         response
@@ -180,6 +220,61 @@ impl DurableObject for Hub {
 }
 
 impl Hub {
+    /// Gives a viewer a slot in each team that has one free.
+    fn admit(
+        &self,
+        ws: &WebSocket,
+        ip: String,
+        name: String,
+        teams: Vec<TeamRef>,
+        now: u64,
+    ) -> Result<()> {
+        // One person holds one slot, so connecting again takes over from the old connection.
+        for old in self.state.get_websockets_with_tag(VIEWER) {
+            let same = read_attachment::<Viewer>(&old)?.is_some_and(|viewer| {
+                viewer.name.to_lowercase() == name.to_lowercase()
+                    && teams.iter().any(|team| viewer.watches(&team.id))
+            });
+            if same {
+                self.leave(&old)?;
+                old.close(Some(CLOSE_REPLACED), Some("connected somewhere else"))?;
+            }
+        }
+
+        let mut open = Vec::new();
+        let mut full = Vec::new();
+        for team in teams {
+            if self.watchers(&team)?.names.len() < TEAM_SLOTS {
+                open.push(team);
+            } else {
+                full.push(team.name);
+            }
+        }
+        self.state.accept_websocket_with_tags(ws, &[VIEWER]);
+        if open.is_empty() {
+            return ws.close(Some(CLOSE_FULL), Some("no free slot"));
+        }
+        let viewer = Viewer {
+            ip,
+            name,
+            teams: open,
+        };
+        write_attachment(ws, &viewer)?;
+
+        let mut cars = self.all_cars()?;
+        cars.retain(|car| viewer.watches(&car.team));
+        ws.send(&Packet {
+            now,
+            cars,
+            watchers: vec![],
+            full,
+        })?;
+        for team in &viewer.teams {
+            self.broadcast_watchers(team, now)?;
+        }
+        Ok(())
+    }
+
     fn receive(&self, ws: &WebSocket, message: &WebSocketIncomingMessage) -> Result<()> {
         let now = now_ms();
         let update = match message {
@@ -191,7 +286,8 @@ impl Hub {
             _ => None,
         };
         // Viewers have nothing to say, and every message costs a request.
-        let (Some(mut publisher), Some(update)) = (read_publisher(ws)?, update) else {
+        let (Some(mut publisher), Some(update)) = (read_attachment::<Publisher>(ws)?, update)
+        else {
             self.budget.borrow_mut().connection(now / 1000);
             self.save_used(now, 1)?;
             return self.disconnect(ws, "invalid message");
@@ -231,7 +327,7 @@ impl Hub {
             saved_laps: update.laps.iter().map(|lap| lap.lap).collect(),
         })?;
         if let Some(car) = changed {
-            self.broadcast(now, car)?;
+            self.broadcast_car(car, now)?;
         }
         if publisher.early > MAX_EARLY {
             return self.disconnect(ws, "sending too often");
@@ -278,9 +374,18 @@ impl Hub {
         }))
     }
 
+    /// Ends a misbehaving connection and refuses its address for a while.
+    ///
     /// Clears the attachment too, so messages already on their way are counted but not
     /// answered. Replying on a closed socket is an error.
     fn disconnect(&self, ws: &WebSocket, reason: &str) -> Result<()> {
+        let ip = match read_attachment::<Publisher>(ws)? {
+            Some(publisher) => Some(publisher.ip),
+            None => read_attachment::<Viewer>(ws)?.map(|viewer| viewer.ip),
+        };
+        if let Some(ip) = ip {
+            self.block(&ip, now_ms())?;
+        }
         self.leave(ws)?;
         write_attachment(ws, &())?;
         ws.close(Some(1008), Some(reason))
@@ -288,10 +393,17 @@ impl Hub {
 
     /// Handles a socket going away. Safe to call twice.
     fn leave(&self, ws: &WebSocket) -> Result<()> {
-        let Some(mut publisher) = read_publisher(ws)? else {
+        let now = now_ms();
+        if let Some(viewer) = read_attachment::<Viewer>(ws)? {
+            write_attachment(ws, &())?;
+            for team in &viewer.teams {
+                self.broadcast_watchers(team, now)?;
+            }
+            return Ok(());
+        }
+        let Some(mut publisher) = read_attachment::<Publisher>(ws)? else {
             return Ok(());
         };
-        let now = now_ms();
         if publisher.unsaved > 0 {
             self.save_used(now, publisher.unsaved)?;
             publisher.unsaved = 0;
@@ -308,23 +420,64 @@ impl Hub {
         car.connected = false;
         car.live = false;
         self.save_car(&car)?;
-        self.broadcast(now, car)
+        self.broadcast_car(car, now)
     }
 
-    fn broadcast(&self, now: u64, car: CarState) -> Result<()> {
+    fn broadcast_car(&self, car: CarState, now: u64) -> Result<()> {
         let team = car.team.clone();
-        let packet = serde_json::to_string(&Packet {
+        let packet = Packet {
             now,
             cars: vec![car],
-        })?;
+            watchers: vec![],
+            full: vec![],
+        };
+        self.send_to_viewers(&team, &packet)
+    }
+
+    fn broadcast_watchers(&self, team: &TeamRef, now: u64) -> Result<()> {
+        let packet = Packet {
+            now,
+            cars: vec![],
+            watchers: vec![self.watchers(team)?],
+            full: vec![],
+        };
+        self.send_to_viewers(&team.id, &packet)
+    }
+
+    fn send_to_viewers(&self, team: &str, packet: &Packet) -> Result<()> {
+        let packet = serde_json::to_string(packet)?;
         for ws in self.state.get_websockets_with_tag(VIEWER) {
-            let teams: Option<Vec<String>> = read_attachment(&ws)?;
-            if teams.is_some_and(|teams| teams.contains(&team)) {
+            if read_attachment::<Viewer>(&ws)?.is_some_and(|viewer| viewer.watches(team)) {
                 // One viewer dropping out must not stop the others getting the packet.
                 let _ = ws.send_with_str(&packet);
             }
         }
         Ok(())
+    }
+
+    fn watchers(&self, team: &TeamRef) -> Result<Watchers> {
+        let mut names = Vec::new();
+        for ws in self.state.get_websockets_with_tag(VIEWER) {
+            if let Some(viewer) = read_attachment::<Viewer>(&ws)?
+                && viewer.watches(&team.id)
+            {
+                names.push(viewer.name);
+            }
+        }
+        names.sort_by_key(|name| name.to_lowercase());
+        Ok(Watchers {
+            team: team.id.clone(),
+            team_name: team.name.clone(),
+            names,
+        })
+    }
+
+    fn publishers(&self) -> Result<Vec<Publisher>> {
+        let mut publishers = Vec::new();
+        for ws in self.state.get_websockets_with_tag(PUBLISHER) {
+            publishers.extend(read_attachment(&ws)?);
+        }
+        Ok(publishers)
     }
 
     /// Every car's newest state, from SQLite and from connected publishers.
@@ -337,8 +490,8 @@ impl Hub {
         // A redeploy or crash drops sockets without a close event, so a saved car counts as
         // connected only if its publisher is still here.
         let mut present = vec![false; cars.len()];
-        for ws in self.state.get_websockets_with_tag(PUBLISHER) {
-            let Some(live) = read_publisher(&ws)?.and_then(|publisher| publisher.state) else {
+        for publisher in self.publishers()? {
+            let Some(live) = publisher.state else {
                 continue;
             };
             match cars
@@ -425,6 +578,25 @@ impl Hub {
         Ok(())
     }
 
+    fn block(&self, ip: &str, now: u64) -> Result<()> {
+        self.sql.exec(
+            "INSERT INTO blocked (ip, until) VALUES (?, ?)
+             ON CONFLICT DO UPDATE SET until = excluded.until",
+            vec![ip.into(), integer(now + BLOCK_MS)],
+        )?;
+        Ok(())
+    }
+
+    fn is_blocked(&self, ip: &str, now: u64) -> Result<bool> {
+        self.sql
+            .exec("DELETE FROM blocked WHERE until <= ?", vec![integer(now)])?;
+        let rows: Vec<BlockedRow> = self
+            .sql
+            .exec("SELECT ip FROM blocked WHERE ip = ?", vec![ip.into()])?
+            .to_array()?;
+        Ok(rows.iter().any(|row| row.ip == ip))
+    }
+
     fn delete_old(&self, now: u64) -> Result<()> {
         let cutoff = now.saturating_sub(KEEP_MS);
         for (query, limit) in [
@@ -461,12 +633,8 @@ fn write_attachment<T: Serialize>(ws: &WebSocket, value: &T) -> Result<()> {
     ws.serialize_attachment(serde_json::to_string(value)?)
 }
 
+/// `None` if the socket holds a different kind of attachment.
 fn read_attachment<T: for<'de> Deserialize<'de>>(ws: &WebSocket) -> Result<Option<T>> {
     let text: Option<String> = ws.deserialize_attachment()?;
     Ok(text.and_then(|text| serde_json::from_str(&text).ok()))
-}
-
-/// `None` for a viewer's socket.
-fn read_publisher(ws: &WebSocket) -> Result<Option<Publisher>> {
-    read_attachment(ws)
 }

@@ -54,7 +54,7 @@ To add a team later, repeat steps 1 and 3.
 
 - **Drivers** get the driver key. It can also watch.
 - **Teammates** get a link: `https://<address>/#<viewer key>`. For several teams, separate the keys
-  with commas. The page remembers them.
+  with commas. They enter their name once, and the page remembers both. Each team has 8 slots.
 
 To replace a leaked key, remove the team's entry from `secrets.json`, add the team again and
 redeploy. A redeploy also disconnects everyone, so old connections don't stay open.

@@ -12,12 +12,13 @@
 <header>
   <h1>Fuel Relay</h1>
   <p id="status" role="status"></p>
+  <button type="button" id="resume" hidden>Resume here</button>
 </header>
-<main id="cars"></main>
-<form id="add">
-  <label for="key">Viewer key</label>
-  <input id="key" autocomplete="off" spellcheck="false" required pattern="[A-Za-z0-9\-]+">
-  <button>Add team</button>
+<main id="teams"></main>
+<form id="settings">
+  <label>Your name <input id="name" autocomplete="nickname" maxlength="24" required></label>
+  <label>Add a viewer key <input id="key" autocomplete="off" spellcheck="false" pattern="\s*[A-Za-z0-9\-]+\s*"></label>
+  <button>Save</button>
   <button type="button" id="forget">Remove all teams</button>
 </form>
 </body>

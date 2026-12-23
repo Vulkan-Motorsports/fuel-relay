@@ -1,8 +1,8 @@
 //! JSON messages between clients, the hub and viewers.
 //!
 //! Keys travel in the `Sec-WebSocket-Protocol` header after [`SUBPROTOCOL`], because browsers
-//! can't set any other header on a WebSocket. They never appear in a URL. Viewers send no
-//! messages at all.
+//! can't set any other header on a WebSocket. They never appear in a URL. A viewer's name
+//! travels the same way, encoded by [`encode_name`]. Viewers send no messages at all.
 
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +13,37 @@ pub const PUBLISH_PATH: &str = "/ws/publish";
 pub const WATCH_PATH: &str = "/ws/watch";
 /// The hub closes a connection that sends a longer message.
 pub const MAX_MESSAGE_BYTES: usize = 4096;
+
+/// Viewers each team can have at once.
+pub const TEAM_SLOTS: usize = 8;
+/// Close code: the same person connected again somewhere else.
+pub const CLOSE_REPLACED: u16 = 4001;
+/// Close code: every team this viewer asked for is full.
+pub const CLOSE_FULL: u16 = 4002;
+
+const NAME_PREFIX: &str = "name.";
+const MAX_NAME_CHARS: usize = 24;
+
+/// Hex, because the header allows only a few characters.
+pub fn encode_name(name: &str) -> String {
+    let hex: String = name.bytes().map(|byte| format!("{byte:02x}")).collect();
+    format!("{NAME_PREFIX}{hex}")
+}
+
+/// `None` if this isn't an encoded name, or the name isn't fit to show.
+pub fn decode_name(text: &str) -> Option<String> {
+    let hex = text.strip_prefix(NAME_PREFIX)?;
+    if !hex.len().is_multiple_of(2) || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let bytes = (0..hex.len())
+        .step_by(2)
+        .map(|start| u8::from_str_radix(&hex[start..start + 2], 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    let name = String::from_utf8(bytes).ok()?.trim().to_owned();
+    let length_ok = (1..=MAX_NAME_CHARS).contains(&name.chars().count());
+    (length_ok && !name.chars().any(char::is_control)).then_some(name)
+}
 
 /// Fuel used on one clean lap.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -64,6 +95,17 @@ pub struct Packet {
     /// Hub time in Unix milliseconds, for working out how old each car's data is.
     pub now: u64,
     pub cars: Vec<CarState>,
+    /// Who is watching, for each team where that changed.
+    pub watchers: Vec<Watchers>,
+    /// Names of teams that had no free slot. Only in the first packet.
+    pub full: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Watchers {
+    pub team: String,
+    pub team_name: String,
+    pub names: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -84,4 +126,23 @@ pub struct CarState {
     pub long_average: Option<f32>,
     pub laps_left: Option<f32>,
     pub updated_at: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_survive_the_header_and_bad_ones_are_refused() {
+        assert_eq!(
+            decode_name(&encode_name(" Jörg Ø. ")),
+            Some("Jörg Ø.".into())
+        );
+        for bad in ["", "  ", "a\nb", &"x".repeat(25)] {
+            assert_eq!(decode_name(&encode_name(bad)), None, "{bad:?}");
+        }
+        for not_a_name in ["some-key", "name.4", "name.zz", "name.ff", "name.é"] {
+            assert_eq!(decode_name(not_a_name), None);
+        }
+    }
 }

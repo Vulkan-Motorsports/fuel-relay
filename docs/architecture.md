@@ -138,13 +138,32 @@ Sending to viewers is free, but every connection and every message from a viewer
 gets one packet covering all of them, then only the cars that change. Teams it has no key for are
 never sent, because fuel data is useful to rivals.
 
-### 6. Access
+**Named slots.** Each team has 8 slots for viewers, and everyone watching a team sees the names in
+them. A slot is held only while connected, so a paused page frees its slot. Connecting again under
+the same name takes over that person's slot. The old page then waits for a click instead of
+fighting for it. Names are typed by the viewer, not verified. Drivers don't use slots; their name
+comes from iRacing and is shown beside the team name on the car.
+
+### 6. Access and spam
 
 - Two long random keys per team: one to publish, one to view.
 - The Worker stores only hashes, as a secret, and rejects unknown keys before reaching the
   hub. Otherwise strangers could use up the quota.
 - The viewer link carries its key after the `#`, so it isn't sent in the page request. The
   page sends it in the `Sec-WebSocket-Protocol` header, the only one a browser can set.
+
+| Abuse | What stops it |
+|---|---|
+| Connecting over and over | 10 attempts per address per minute, refused before the hub |
+| Too many viewers | 8 slots per team |
+| Too many drivers' clients | 8 per team |
+| A client sending too fast, invalid data, or any message from a viewer | Disconnected, and the address is refused for 10 minutes |
+| The page itself reconnecting too often | At least 10 seconds between connections, with growing delays after failures |
+
+Cloudflare's rate limiter is approximate and counts separately in each of its locations. Requests it
+refuses still count toward the Worker's own limit of 100,000 a day, but not toward the hub's. If the
+Worker's limit ran out, new connections would fail until midnight UTC. People sharing one internet
+connection share one address, so a block affects all of them.
 
 ## Data
 

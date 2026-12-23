@@ -2,34 +2,54 @@
 
 // Connections cost requests, so only stay connected while someone is looking.
 const GRACE_MS = 30_000;
-const RETRY_MIN_MS = 5_000;
+// Moving the cursor in and out, or editing teams, must not cause a burst of connections.
+const CONNECT_GAP_MS = 10_000;
 const RETRY_MAX_MS = 5 * 60_000;
 const STALE_MS = 6 * 60_000;
+// These three match crates/core/src/protocol.rs.
+const TEAM_SLOTS = 8;
+const CLOSE_REPLACED = 4001;
+const CLOSE_FULL = 4002;
 
 const $ = (id) => document.getElementById(id);
 const cars = new Map();
+const watchers = new Map();
 let keys = JSON.parse(localStorage.getItem("keys") ?? "[]");
+let name = localStorage.getItem("name") ?? "";
+let full = [];
 let socket = null;
+let lastConnect = Number(sessionStorage.getItem("lastConnect") ?? 0);
 let clockOffset = 0;
 let hovering = false;
 let graceTimer = null;
 let retryTimer = null;
-let retryDelay = RETRY_MIN_MS;
+let retryDelay = CONNECT_GAP_MS;
+// Set when reconnecting by itself would be wrong. Cleared by the Resume button.
+let stopped = "";
 
 // A link can carry keys after the #, which browsers never send to the server.
 function takeKeysFromLink() {
   const found = location.hash.slice(1).split(",").filter((key) => /^[A-Za-z0-9-]+$/.test(key));
   if (!found.length) return;
   history.replaceState(null, "", location.pathname);
-  setKeys([...keys, ...found]);
+  save(name, [...keys, ...found]);
 }
 
-function setKeys(next) {
-  keys = [...new Set(next)];
+function save(nextName, nextKeys) {
+  name = nextName.trim();
+  keys = [...new Set(nextKeys)];
+  localStorage.setItem("name", name);
   localStorage.setItem("keys", JSON.stringify(keys));
   cars.clear();
+  watchers.clear();
+  full = [];
+  restart();
+}
+
+function restart() {
   disconnect();
-  retryDelay = RETRY_MIN_MS;
+  stopped = "";
+  retryDelay = CONNECT_GAP_MS;
   update();
 }
 
@@ -39,7 +59,7 @@ function update() {
   if (isLooking()) {
     clearTimeout(graceTimer);
     graceTimer = null;
-    if (!socket && !retryTimer && keys.length) connect();
+    if (!socket && !retryTimer && !stopped && keys.length && name) connectSoon();
   } else if (socket && !graceTimer) {
     graceTimer = setTimeout(() => {
       graceTimer = null;
@@ -50,26 +70,45 @@ function update() {
   render();
 }
 
+function connectSoon() {
+  const wait = lastConnect + CONNECT_GAP_MS - Date.now();
+  if (wait > 0 && wait <= CONNECT_GAP_MS) retryIn(wait);
+  else connect();
+}
+
+function retryIn(delay) {
+  retryTimer = setTimeout(() => {
+    retryTimer = null;
+    update();
+  }, delay);
+}
+
 function connect() {
+  lastConnect = Date.now();
+  sessionStorage.setItem("lastConnect", lastConnect);
+  const hex = [...new TextEncoder().encode(name)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
   const scheme = location.protocol === "https:" ? "wss:" : "ws:";
-  const ws = new WebSocket(`${scheme}//${location.host}/ws/watch`, ["fuel-relay", ...keys]);
+  const ws = new WebSocket(`${scheme}//${location.host}/ws/watch`, ["fuel-relay", `name.${hex}`, ...keys]);
   socket = ws;
   ws.onmessage = (event) => {
     if (socket !== ws) return;
     const packet = JSON.parse(event.data);
-    retryDelay = RETRY_MIN_MS;
+    retryDelay = CONNECT_GAP_MS;
     clockOffset = packet.now - Date.now();
+    if (packet.full.length) full = packet.full;
     for (const car of packet.cars) cars.set(`${car.team}/${car.car}`, car);
+    for (const team of packet.watchers) watchers.set(team.team, team);
     render();
   };
-  ws.onclose = () => {
+  ws.onclose = (event) => {
     if (socket !== ws) return;
     socket = null;
-    retryTimer = setTimeout(() => {
-      retryTimer = null;
-      update();
-    }, retryDelay);
-    retryDelay = Math.min(retryDelay * 2, RETRY_MAX_MS);
+    if (event.code === CLOSE_REPLACED) stopped = `${name} connected somewhere else`;
+    else if (event.code === CLOSE_FULL) stopped = `All ${TEAM_SLOTS} slots are taken`;
+    else {
+      retryIn(retryDelay);
+      retryDelay = Math.min(retryDelay * 2, RETRY_MAX_MS);
+    }
     render();
   };
 }
@@ -98,45 +137,73 @@ function age(ms) {
   return minutes < 60 ? `${minutes} min ago` : `${Math.floor(minutes / 60)} h ago`;
 }
 
-function card(car) {
+function carCard(car) {
   const old = Date.now() + clockOffset - car.updated_at;
   const node = element("article", "", "");
   node.classList.toggle("low", car.laps_left != null && car.laps_left <= 5);
   node.classList.toggle("stale", !car.connected || old > STALE_MS);
   const laps = element("p", "laps", number(car.laps_left, 1));
   laps.append(element("small", "", " laps left"));
-  const where = !car.connected ? "not connected" : car.on_pit_road ? "on pit road" : `lap ${car.lap}`;
+  const where = !car.connected ? "Not connected" : car.on_pit_road ? "On pit road" : `Lap ${car.lap}`;
   node.append(
-    element("h2", "", car.team_name),
-    element("p", "detail", `${car.driver}, ${where}`),
+    element("h3", "", `${car.team_name} · ${car.driver}`),
+    element("p", "detail", `${where}, ${age(old)}`),
     laps,
     element("p", "", `Fuel ${number(car.fuel, 1)}`),
     element("p", "", `Per lap: ${number(car.short_average, 2)} (last 3), ${number(car.long_average, 2)} (last 10)`),
-    element("p", "detail", age(old)),
   );
   return node;
+}
+
+function teamSection(id, teamName, connected) {
+  const section = element("section", "", "");
+  section.append(element("h2", "", teamName));
+  const slots = element("ul", "slots", "");
+  const names = connected ? watchers.get(id)?.names ?? [] : [];
+  slots.setAttribute("aria-label", `Watching ${teamName}`);
+  for (let slot = 0; slot < TEAM_SLOTS; slot++) {
+    slots.append(names[slot] ? element("li", "", names[slot]) : element("li", "free", "Free"));
+  }
+  const teamCars = [...cars.values()]
+    .filter((car) => car.team === id)
+    .sort((a, b) => b.updated_at - a.updated_at);
+  const grid = element("div", "cars", "");
+  grid.append(...teamCars.map(carCard));
+  if (connected) section.append(slots);
+  section.append(teamCars.length ? grid : element("p", "detail", "No car on track yet"));
+  return section;
 }
 
 function render() {
   const open = socket?.readyState === WebSocket.OPEN;
   document.body.classList.toggle("paused", !open);
   const status = !keys.length ? "Add a viewer key to start"
-    : open ? (cars.size ? "Connected" : "Connected, no cars yet")
+    : !name ? "Enter your name to start"
+    : stopped ? stopped
+    : open ? (full.length ? `Connected. No free slot in ${full.join(", ")}` : "Connected")
     : !isLooking() ? "Paused. Click or point here to resume"
-    : retryTimer ? "Can't connect. Check the key, or wait for a retry"
+    : retryTimer ? "Waiting to connect. If this lasts, check the key"
     : "Connecting";
   // Only touch the text when it changes, or screen readers repeat it every second.
   if ($("status").textContent !== status) $("status").textContent = status;
-  const sorted = [...cars.values()].sort((a, b) => a.team_name.localeCompare(b.team_name) || a.car.localeCompare(b.car));
-  $("cars").replaceChildren(...sorted.map(card));
+  $("resume").hidden = !stopped;
+
+  const teams = new Map();
+  for (const team of watchers.values()) teams.set(team.team, team.team_name);
+  for (const car of cars.values()) teams.set(car.team, car.team_name);
+  const sorted = [...teams].sort(([, a], [, b]) => a.localeCompare(b));
+  $("teams").replaceChildren(...sorted.map(([id, teamName]) => teamSection(id, teamName, open)));
 }
 
-$("add").addEventListener("submit", (event) => {
+$("name").value = name;
+$("settings").addEventListener("submit", (event) => {
   event.preventDefault();
-  setKeys([...keys, $("key").value.trim()]);
+  const key = $("key").value.trim();
+  save($("name").value, key ? [...keys, key] : keys);
   $("key").value = "";
 });
-$("forget").addEventListener("click", () => setKeys([]));
+$("forget").addEventListener("click", () => save(name, []));
+$("resume").addEventListener("click", restart);
 document.documentElement.addEventListener("pointerenter", () => { hovering = true; update(); });
 document.documentElement.addEventListener("pointerleave", () => { hovering = false; update(); });
 document.addEventListener("visibilitychange", update);
