@@ -6,8 +6,10 @@ iRacing only gives the live fuel level to whoever is in the car. Fuel Relay is a
 each driver leaves running. The current driver's app sends their fuel to a web page, so the rest of the
 team can plan the next stop from any browser or phone. It works alongside any overlay.
 
-> **Status:** early. It works in automated tests against a simulated iRacing. It hasn't been used in a
-> live race yet, and there is no public server or download.
+> **Status:** early. It works in automated tests against a simulated iRacing, but hasn't been used in a
+> live race yet. Get the app only from this repository's
+> [releases](https://github.com/Vulkan-Motorsports/fuel-relay/releases). It isn't signed, so Windows may
+> warn about an unknown publisher.
 
 ## What the page shows
 
@@ -23,11 +25,17 @@ Laps with a pit stop, a refuel or a tow don't count toward the averages.
 
 1. Every driver starts `fuel-relay.exe` and leaves it running. There is nothing to set up: in a team
    session, the team goes online under its iRacing name.
-2. Press Enter in the app's window to open the team's page. For someone without the app, send them the
-   link that the app shows.
+2. Press Enter in the app's window to open the team's page. For someone without the app, type `c` and
+   Enter to copy the link, then send it to them.
 3. After a driver swap, press the new driver's name on the page. Only that driver's app sends fuel.
 
 The team goes offline when the last app leaves the session.
+
+**Updates:** a released app looks for a newer version on this repository's releases page when it starts, and
+every 6 hours while iRacing is closed. It installs it and reopens in a new window. It never does this while
+you're in the car. It installs only files that GitHub's own build machines made and uploaded, never one that a
+person added by hand. Start it with `--no-update` to turn this off. Version 0.1.0 can't update itself, so replace
+that one by hand.
 
 To try it alone, start it with `fuel-relay --solo`.
 
@@ -51,8 +59,24 @@ The reasoning and the numbers are in [docs/architecture.md](docs/architecture.md
 While you're in a team session, the app sends your iRacing name and user ID, your team's name and ID, and
 whether you're in the car. While you're also the picked driver, it adds fuel, lap and race time.
 
-Anyone with your team's link can see this and pick the driver, so share it only with your team. There is no
-password: a modified app could pose as a teammate.
+Anyone with your team's link can see this and pick the driver, so share it only with your team.
+
+**There is no password, so don't treat your fuel as secret from a determined rival.** Someone with a modified
+app could join as a new driver, get the link, see your fuel and pick themselves. They can't take over a
+teammate's connection, and only the picked driver can change the numbers. If two apps use the same name, the
+page shows a number beside each. Each app shows its own number in its window.
+
+| Kept on the server | For how long |
+|---|---|
+| Fuel, laps and the driver's name | 3 days |
+| Team name, ID and link | 30 days after the team was last online |
+| Internet address (only the network part for IPv6) and how much it used, to share the free server fairly | Until the next day's first visitor |
+| Internet address, after misbehaving | 10 minutes |
+
+Looking for updates shows GitHub your internet address and the app's version, like any download.
+
+Old data is deleted when the first visitor of a day arrives, so it can stay longer if nobody uses the server.
+The app keeps your iRacing name and a random secret for each server in `%APPDATA%\FuelRelay`.
 
 ## Building it
 

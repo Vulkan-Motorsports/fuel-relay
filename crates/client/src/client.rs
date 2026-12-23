@@ -3,20 +3,23 @@
 use std::time::Duration;
 
 use fuel_relay_core::fuel::FuelTracker;
-use fuel_relay_core::protocol::{Ack, Driver, FromClient, Join, LapUse, ToClient, Update};
+use fuel_relay_core::protocol::{
+    Ack, Driver, FromClient, Join, LapUse, MAX_LAPS_PER_MESSAGE, ToClient, Update,
+};
 use fuel_relay_core::publish::{MIN_GAP, PublishGate, Reason};
 use fuel_relay_core::race::RaceLeft;
 use fuel_relay_core::telemetry::Sample;
 
 use crate::session::Session;
 use crate::sim::Frame;
-use crate::uploader::{Command, Event, Failure, Uploader};
+use crate::uploader::{Command, Event, Failure, OUTDATED, Uploader};
 
 const FIRST_RETRY: Duration = Duration::from_secs(10);
 const MAX_RETRY: Duration = Duration::from_secs(60);
 const REFUSED_RETRY: Duration = Duration::from_secs(120);
-/// Keeps a message under the relay's size limit after a long dropout.
-const MAX_LAPS_PER_MESSAGE: usize = 50;
+/// Without an answer for this long, something is wrong even if the connection still seems fine.
+/// Longer than connecting can take.
+const ANSWER_WITHIN: Duration = Duration::from_secs(90);
 /// The relay's limit for a name.
 const MAX_NAME_BYTES: usize = 64;
 
@@ -67,6 +70,8 @@ struct Team {
 
 pub struct Client {
     uploader: Uploader,
+    /// This app's own secret, so that nobody else can take over its connection.
+    device: String,
     /// Also join outside team sessions, for trying things out.
     solo: bool,
     tracker: FuelTracker,
@@ -82,6 +87,8 @@ pub struct Client {
     due: Option<Reason>,
     /// A message is waiting for its answer. Holds its car, if it was about one.
     in_flight: Option<Option<String>>,
+    /// When we last joined or sent something.
+    asked_at: Duration,
     next_send: Duration,
     next_join: Duration,
     failures: u32,
@@ -90,9 +97,10 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn new(uploader: Uploader, solo: bool, own_name: Option<OwnName>) -> Self {
+    pub fn new(uploader: Uploader, device: String, solo: bool, own_name: Option<OwnName>) -> Self {
         Self {
             uploader,
+            device,
             solo,
             tracker: FuelTracker::default(),
             gate: PublishGate::default(),
@@ -103,6 +111,7 @@ impl Client {
             laps: Vec::new(),
             due: None,
             in_flight: None,
+            asked_at: Duration::ZERO,
             next_send: Duration::ZERO,
             next_join: Duration::ZERO,
             failures: 0,
@@ -121,11 +130,21 @@ impl Client {
         Some((&team.name, team.key.as_deref()?))
     }
 
+    /// Whether the relay has refused this version.
+    pub fn is_outdated(&self) -> bool {
+        self.problem.as_deref() == Some(OUTDATED)
+    }
+
+    pub fn is_driving(&self) -> bool {
+        self.driving
+    }
+
     /// Call several times a second. `now` is monotonic time.
     pub fn step(&mut self, now: Duration, frame: Option<Frame>) {
         while let Ok(event) = self.uploader.events.try_recv() {
             self.handle(event, now);
         }
+        self.give_up_waiting(now);
 
         let mut sample = frame.as_ref().map_or(NOT_DRIVING, |frame| frame.sample);
         sample.team_session |= self.solo && frame.is_some();
@@ -155,7 +174,21 @@ impl Client {
             self.due = None;
         }
         if self.in_flight.is_none() && now >= self.next_send {
-            self.send_if_due();
+            self.send_if_due(now);
+        }
+    }
+
+    /// Connects again if the relay has gone quiet, so one lost answer can't silence the driver.
+    fn give_up_waiting(&mut self, now: Duration) {
+        let joining = self.team.as_ref().is_some_and(|team| team.key.is_none());
+        let waiting = joining || self.in_flight.is_some();
+        if waiting && now.saturating_sub(self.asked_at) >= ANSWER_WITHIN {
+            self.command(Command::Leave);
+            let failure = Failure {
+                message: "the relay didn't answer".into(),
+                refused: false,
+            };
+            self.handle(Event::Failed(failure), now);
         }
     }
 
@@ -209,7 +242,9 @@ impl Client {
                 name: driver_name.clone(),
                 in_car: self.driving,
             },
+            device: self.device.clone(),
         }));
+        self.asked_at = now;
         self.in_flight = None;
         self.team = Some(Team {
             identity: (session.team_id, session.user_id),
@@ -244,9 +279,9 @@ impl Client {
         });
     }
 
-    fn send_if_due(&mut self) {
+    fn send_if_due(&mut self, now: Duration) {
         if let Some(reason) = self.due.take() {
-            self.send_update(reason);
+            self.send_update(reason, now);
             return;
         }
         let Some(user_id) = self.team.as_ref().map(|team| team.identity.1) else {
@@ -268,14 +303,16 @@ impl Client {
         team.shown_in_car = in_car;
         team.shown_name.clone_from(&name);
         self.in_flight = Some(None);
+        self.asked_at = now;
         self.command(Command::Send(FromClient::InCar { in_car, name }));
     }
 
-    fn send_update(&mut self, reason: Reason) {
+    fn send_update(&mut self, reason: Reason, now: Duration) {
         let Some(stint) = &self.stint else { return };
         let sample = &stint.sample;
         let leaving = reason == Reason::StoppedDriving;
-        let laps = self.laps.iter().take(MAX_LAPS_PER_MESSAGE);
+        // The newest first, because the averages need those. After a long dropout the rest follow.
+        let first = self.laps.len().saturating_sub(MAX_LAPS_PER_MESSAGE);
         let update = Update {
             reason,
             car: stint.car.clone(),
@@ -284,7 +321,7 @@ impl Client {
             fuel: (!leaving).then_some(sample.fuel),
             on_pit_road: sample.on_pit_road,
             live: self.gate.is_live(),
-            laps: laps.copied().collect(),
+            laps: self.laps[first..].to_vec(),
             race: stint.race.filter(|_| !leaving),
             lap_time: self.tracker.lap_time().filter(|time| *time >= 1.0),
             tank: stint.tank,
@@ -294,6 +331,7 @@ impl Client {
             team.shown_name.clone_from(&update.driver);
         }
         self.in_flight = Some(Some(update.car.clone()));
+        self.asked_at = now;
         self.command(Command::Send(FromClient::Update(update)));
     }
 
@@ -478,7 +516,7 @@ mod tests {
             events: outbox,
         };
         (
-            Client::new(Uploader { commands, events }, false, None),
+            Client::new(Uploader { commands, events }, "d".into(), false, None),
             relay,
         )
     }
@@ -669,18 +707,60 @@ mod tests {
         step(&mut client, 1, &at(0, 50.0));
         // The first message is never answered, so the finished lap stays queued.
         relay.sent().unwrap();
-        step(&mut client, 100, &at(1, 48.0));
-        step(&mut client, 200, &at(2, 46.0));
+        step(&mut client, 20, &at(1, 48.0));
+        step(&mut client, 40, &at(2, 46.0));
         assert_eq!(client.laps.len(), 1);
 
         relay.ack();
         let mut race = at(0, 60.0);
         race.session_num = 2;
-        step(&mut client, 400, &race);
-        step(&mut client, 410, &race);
-        let update = relay.update(&mut client, 410);
+        step(&mut client, 60, &race);
+        step(&mut client, 70, &race);
+        let update = relay.update(&mut client, 70);
         assert_eq!((&*update.car, update.laps.len()), ("7-9-2", 0));
         assert_eq!(client.tracker.burn().short(), None);
+    }
+
+    #[test]
+    fn a_lost_answer_means_connecting_again() {
+        let (mut client, relay) = start();
+        step(&mut client, 0, &at(0, 50.0));
+        relay.accept(true);
+        step(&mut client, 1, &at(0, 50.0));
+        relay.sent().unwrap();
+        // The relay never answers, although the connection stays open.
+        step(&mut client, 90, &at(0, 49.0));
+        assert!(relay.commands.try_recv().is_err());
+        step(&mut client, 91, &at(0, 48.0));
+        assert!(matches!(relay.commands.try_recv(), Ok(Command::Leave)));
+        step(&mut client, 101, &at(0, 47.0));
+        relay.accept(true);
+        step(&mut client, 102, &at(0, 46.0));
+        assert_eq!(relay.update(&mut client, 102).fuel, Some(46.0));
+
+        // The same goes for joining.
+        relay.fail(false);
+        step(&mut client, 103, &at(0, 45.0));
+        step(&mut client, 113, &at(0, 45.0));
+        assert!(matches!(relay.commands.try_recv(), Ok(Command::Join(_))));
+        step(&mut client, 203, &at(0, 45.0));
+        assert!(matches!(relay.commands.try_recv(), Ok(Command::Leave)));
+    }
+
+    #[test]
+    fn a_backlog_is_sent_newest_first() {
+        let (mut client, relay) = start();
+        step(&mut client, 0, &at(0, 100.0));
+        relay.accept(true);
+        step(&mut client, 1, &at(0, 100.0));
+        relay.update(&mut client, 1);
+        client.laps = (1..=25).map(|lap| LapUse { lap, used: 2.0 }).collect();
+        for (second, lap, laps) in [(20, 30, 16..=25), (40, 40, 6..=15), (60, 50, 1..=5)] {
+            step(&mut client, second, &at(lap, 90.0));
+            let sent = relay.update(&mut client, second).laps;
+            assert!(sent.iter().map(|lap| lap.lap).eq(laps));
+        }
+        assert!(client.laps.is_empty());
     }
 
     #[test]

@@ -12,6 +12,10 @@ const CLOSE_REPLACED = 4001;
 const CLOSE_FULL = 4002;
 const CLOSE_UNKNOWN = 4003;
 
+// The hub looks at no more than this many.
+const MAX_KEYS = 16;
+const isKey = (text) => /^[0-9a-f]{48}$/.test(text);
+
 const LITRES_PER_GALLON = 3.785411784;
 
 const $ = (id) => document.getElementById(id);
@@ -19,7 +23,7 @@ const cars = new Map();
 const teams = new Map();
 // Each team keeps its elements, so buttons don't vanish under the cursor or lose focus.
 const sections = new Map();
-let keys = JSON.parse(localStorage.getItem("keys") ?? "[]");
+let keys = JSON.parse(localStorage.getItem("keys") ?? "[]").filter(isKey);
 let name = localStorage.getItem("name") ?? "";
 let unit = localStorage.getItem("unit") ?? (navigator.language === "en-US" ? "gal" : "L");
 let full = [];
@@ -37,10 +41,11 @@ let stopped = "";
 // also carries the driver's name.
 function takeKeysFromLink() {
   const parts = location.hash.slice(1).split(",");
-  const found = parts.filter((key) => /^[A-Za-z0-9-]+$/.test(key));
+  const found = parts.filter(isKey);
   if (!found.length) return;
   const hex = parts.find((part) => /^name\.([0-9a-f]{2})+$/.test(part))?.slice(5);
-  if (hex) {
+  // Never over a name someone already has, because anyone can make a link.
+  if (hex && !name) {
     const bytes = Uint8Array.from(hex.match(/../g), (pair) => parseInt(pair, 16));
     name = [...new TextDecoder().decode(bytes)].slice(0, 24).join("");
     $("name").value = name;
@@ -51,7 +56,7 @@ function takeKeysFromLink() {
 
 function save(nextName, nextKeys) {
   name = nextName.trim();
-  keys = [...new Set(nextKeys)];
+  keys = [...new Set(nextKeys)].slice(-MAX_KEYS);
   localStorage.setItem("name", name);
   localStorage.setItem("keys", JSON.stringify(keys));
   cars.clear();
@@ -218,8 +223,14 @@ function pick(team, driver) {
   if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ team, driver }));
 }
 
+// Two apps can use one name: a second PC, or someone posing as a teammate. The app shows its number.
+function label(team, driver) {
+  const same = team.drivers.filter((other) => other.name.toLowerCase() === driver.name.toLowerCase());
+  return same.length > 1 ? `${driver.name} #${String(driver.id % 1000).padStart(3, "0")}` : driver.name;
+}
+
 function driverButton(team, driver) {
-  const button = element("button", "", driver.name);
+  const button = element("button", "", label(team, driver));
   button.type = "button";
   button.setAttribute("aria-pressed", String(driver.id === team.picked));
   if (driver.in_car) button.append(element("small", "", " in the car"));
@@ -230,6 +241,8 @@ function driverButton(team, driver) {
 function hint(team) {
   const picked = team.drivers.find((driver) => driver.id === team.picked);
   const inCar = team.drivers.find((driver) => driver.in_car);
+  const twin = team.drivers.find((driver) => label(team, driver) !== driver.name);
+  if (twin) return `Two apps are connected as ${twin.name}. The number in each app's window shows which is which`;
   if (!team.drivers.length) return "Offline. Nobody in this team has the app connected";
   if (picked?.in_car) return "";
   if (inCar) return `${inCar.name} is in the car. Pick them to see their fuel`;
@@ -293,7 +306,7 @@ function render() {
 }
 
 // Accepts a whole link or just its key.
-const keyFromLink = (text) => text.slice(text.lastIndexOf("#") + 1).trim();
+const keyFromLink = (text) => text.split(/[#,\s]/).find(isKey);
 
 $("name").value = name;
 $("unit").value = unit;

@@ -8,7 +8,7 @@ tool. Drivers only need `fuel-relay.exe`, and viewers only a browser.
 No Cloudflare account is needed. From `crates/worker`:
 
 ```
-npm install
+npm ci
 cp .dev.vars.example .dev.vars
 npm run dev
 ```
@@ -52,8 +52,8 @@ cargo test -p fuel-relay-tools -p fuel-relay-client -- --ignored
 There is nothing to set up. Each driver starts `fuel-relay.exe` and leaves it running. In a team session
 the team goes online by itself, under its iRacing name.
 
-- **Open the page:** press Enter in the app's window. For someone without the app, send them the link it
-  shows. Each team has 8 places for watching.
+- **Open the page:** press Enter in the app's window. For someone without the app, type `c` and Enter to copy
+  the link. Each team has 8 places for watching.
 - **Driver swap:** anyone on the page presses the new driver's name. Only that driver's app sends fuel.
 - The team goes offline when the last app leaves the session.
 
@@ -73,8 +73,8 @@ It uses the relay on your own PC unless the environment variable `FUEL_RELAY_URL
 Always build it this way before sharing it. A plain `cargo build` puts your PC's folder names, and so
 usually your user name, inside the file.
 
-The result is `target/release/fuel-relay.exe`. It keeps only the user's own iRacing name, in
-`%APPDATA%\FuelRelay`.
+The result is `target/release/fuel-relay.exe`. It keeps the user's own iRacing name and a random
+secret for each relay in `%APPDATA%\FuelRelay`.
 
 - `fuel-relay --solo` also works outside team sessions, for trying it out. It uses the shared daily
   allowance.
@@ -87,13 +87,42 @@ Set `version` in `Cargo.toml`, merge that to `main`, then tag it:
 ```
 git switch main
 git pull
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.1.1
+git push origin v0.1.1
 ```
 
 GitHub tests the code, builds the app and publishes it with its SHA-256 checksum. It refuses if the tag and
-version differ, or if `FUEL_RELAY_URL` isn't set. People need access to this repository to download from it
-while it is private.
+version differ, or if `FUEL_RELAY_URL` isn't set.
+
+Released apps install a newer release by themselves, so **whatever you publish runs on every driver's PC**.
+Keep two-factor login on for every GitHub account that can write to this repository.
+
+When the messages between the app and the relay change, publish the app first if it still works with the old
+relay, then deploy the relay. Apps that the relay refuses look for an update every 5 minutes, unless their
+driver is in the car. Don't do this during a race. For 0.1.1, publish the app first. Version 0.1.0 has no
+updater, so its users must download 0.1.1 by hand before the relay is deployed.
+
+Don't add or replace files on a release by hand, because the apps refuse them. To check that a runner built a
+file:
+
+```
+gh attestation verify fuel-relay.exe --repo Vulkan-Motorsports/fuel-relay
+```
+
+This works from 0.1.1. Every later version must keep answering `--version` with just its number. The updater checks that before
+installing it.
+
+## Dependencies
+
+A hijacked package is usually found within days, so nothing here should be less than 14 days old.
+
+- `Cargo.lock` and `package-lock.json` fix every version by checksum. Builds use `--locked` and `npm ci`.
+- `.cargo/config.toml` and `crates/worker/.npmrc` make updates skip newer versions. That needs Cargo 1.100
+  and npm 11.10. Older ones only print a warning, so check the dates by hand.
+- npm install scripts are off, and GitHub Actions are fixed to a commit rather than a tag.
+- Take a newer version early only for a security fix, and say why in the pull request.
+- Not covered: `worker-build` downloads `esbuild`, `binaryen` and `wasm-bindgen` at versions it chooses, over
+  https but without a checksum of its own. They only run on the PC that deploys.
 
 ## Check usage
 

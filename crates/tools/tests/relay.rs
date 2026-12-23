@@ -2,8 +2,10 @@
 //! `cargo test -p fuel-relay-tools -- --ignored`
 
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime};
 
+use fuel_relay_core::access::{TEAMS_PER_ADDRESS, public_id};
 use fuel_relay_core::protocol::{
     Ack, CLOSE_FULL, CLOSE_REPLACED, CLOSE_UNKNOWN, CarState, Driver, FromClient, Join, LapUse,
     PUBLISH_PATH, Packet, Pick, SUBPROTOCOL, TEAM_SLOTS, TeamState, ToClient, Update, WATCH_PATH,
@@ -19,10 +21,14 @@ const HOST: &str = "127.0.0.1:8787";
 type Socket = WebSocket<TcpStream>;
 
 fn unique() -> u128 {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos()
+    // The clock alone can give the same answer twice in a row.
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    u128::from(call) * 1_000
+        + SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
 }
 
 /// A made-up address, so tests don't share a rate limit. The local server accepts it, while
@@ -51,8 +57,19 @@ fn new_team() -> i64 {
     unique() as i64
 }
 
+/// Each made-up driver has one app, with its own secret.
+fn device(team: i64, driver: i64) -> String {
+    format!("{team:032x}{driver:032x}")
+}
+
+/// What stands for that app on the page.
+fn id(team: i64, driver: i64) -> i64 {
+    public_id(&device(team, driver))
+}
+
 fn join(team: i64, driver: i64, name: &str, in_car: bool) -> String {
     Join {
+        device: device(team, driver),
         team_id: team,
         team_name: format!("Łódź {team}"),
         driver: Driver {
@@ -168,6 +185,7 @@ fn wait_for_watching(viewer: &mut Socket, expected: &[&str]) {
 }
 
 fn pick(viewer: &mut Socket, team: i64, driver: i64) {
+    let driver = id(team, driver);
     let team = team.to_string();
     let text = serde_json::to_string(&Pick { team, driver }).unwrap();
     viewer.send(Message::text(text)).unwrap();
@@ -237,13 +255,13 @@ fn a_team_is_online_while_someone_is_and_anyone_can_pick() {
     let (_cat, _, picked) = drive(team, 3, "Cat", true);
     assert!(!picked);
     wait_for_team(&mut viewer, |state| {
-        state.picked == Some(2) && state.drivers.len() == 3
+        state.picked == Some(id(team, 2)) && state.drivers.len() == 3
     });
 
     pick(&mut viewer, team, 1);
     assert_eq!(hear(&mut bob), ToClient::Picked(false));
     assert_eq!(hear(&mut ann), ToClient::Picked(true));
-    wait_for_team(&mut viewer, |state| state.picked == Some(1));
+    wait_for_team(&mut viewer, |state| state.picked == Some(id(team, 1)));
     // Fuel from anyone else is ignored.
     let car = format!("ignored-{team}");
     send(&mut bob, &update(&car, "Bob", Reason::Lap));
@@ -252,7 +270,7 @@ fn a_team_is_online_while_someone_is_and_anyone_can_pick() {
 
     // Nobody by that number is online, so nothing changes.
     pick(&mut viewer, team, 99);
-    wait_for_team(&mut viewer, |state| state.picked == Some(1));
+    wait_for_team(&mut viewer, |state| state.picked == Some(id(team, 1)));
 
     // Reconnecting keeps the pick and replaces the old connection.
     let (again, _, picked) = drive(team, 1, "Ann", false);
@@ -344,6 +362,7 @@ fn a_stint_reaches_only_the_right_viewers() {
     pick(&mut ours, our_team, 2);
     assert_eq!(hear(&mut bob), ToClient::Picked(true));
     let takeover = Update {
+        lap: 5,
         fuel: Some(90.0),
         ..update(&car, "Bob", Reason::StartedDriving)
     };
@@ -471,4 +490,111 @@ fn misbehaving_clients_are_blocked() {
     }
     assert_eq!(close_code(&mut viewer), Some(1008));
     assert_blocked(&ip);
+}
+
+/// Someone with a modified app, who knows the team's ID and a driver's name and iRacing ID.
+#[test]
+#[ignore = "needs a running Worker"]
+fn an_impostor_cant_replace_a_driver_or_change_the_averages() {
+    let team = new_team();
+    let car = format!("faked-{team}");
+    let (mut ann, key, _) = drive(team, 1, "Ann", true);
+    let mut viewer = watch("Vic", &key);
+    let laps = |laps: &[(i32, f32)]| {
+        laps.iter()
+            .map(|&(lap, used)| LapUse { lap, used })
+            .collect()
+    };
+    let honest = Update {
+        lap: 3,
+        laps: laps(&[(1, 3.0), (2, 3.0), (3, 3.0)]),
+        ..update(&car, "Ann", Reason::Lap)
+    };
+    send(&mut ann, &honest);
+    assert_eq!(next_change(&mut viewer, &car).long_average, Some(3.0));
+
+    let mut fake = Join::decode(&join(team, 1, "Ann", true)).unwrap();
+    fake.device = device(team, 666);
+    fake.team_name = "Renamed".into();
+    let mut impostor = connect_from(&new_ip(), PUBLISH_PATH, &fake.encode()).unwrap();
+    assert!(matches!(hear(&mut impostor), ToClient::Joined { .. }));
+    assert_eq!(hear(&mut impostor), ToClient::Picked(false));
+    // Both show up, the real one is still picked, and the team keeps its name.
+    wait_for_team(&mut viewer, |state| {
+        state.drivers.len() == 2
+            && state.picked == Some(id(team, 1))
+            && state.team_name == format!("Łódź {team}")
+    });
+
+    let forged = Update {
+        lap: 9_999,
+        laps: laps(&[(4, 1.0), (9_998, 1.0)]),
+        ..update(&car, "Ann", Reason::Lap)
+    };
+    assert!(send(&mut impostor, &forged).saved_laps.is_empty());
+    // Laps the car hasn't finished are ignored, even from the picked driver.
+    let next = Update {
+        lap: 4,
+        laps: laps(&[(4, 3.0), (5, 1.0)]),
+        ..update(&car, "Ann", Reason::Lap)
+    };
+    assert_eq!(send(&mut ann, &next).saved_laps, [4]);
+    let state = next_change(&mut viewer, &car);
+    assert_eq!((state.lap, state.long_average), (4, Some(3.0)));
+}
+
+#[test]
+#[ignore = "needs a running Worker"]
+fn one_address_cant_flood_the_relay() {
+    let ip = new_ip();
+    let teams: Vec<i64> = (0..=TEAMS_PER_ADDRESS).map(|_| new_team()).collect();
+    let ask = |team| connect_from(&ip, PUBLISH_PATH, &join(team, 1, "Ann", false));
+    let mut held: Vec<Socket> = teams[1..].iter().map(|team| ask(*team).unwrap()).collect();
+    assert!(ask(teams[0]).unwrap_err().contains("429"));
+    // Leaving makes room.
+    held[0].close(None).unwrap();
+    close_code(&mut held[0]);
+    ask(teams[0]).unwrap();
+
+    // One household's IPv6 addresses count as one.
+    let network = unique() as u16;
+    let refused = (0..20)
+        .filter_map(|n| {
+            connect_from(
+                &format!("2001:db8:0:{network:x}::{n:x}"),
+                WATCH_PATH,
+                "nope",
+            )
+            .err()
+        })
+        .filter(|error| error.contains("429"))
+        .count();
+    assert!(refused >= 8, "only {refused} of 20 refused");
+}
+
+#[test]
+#[ignore = "needs a running Worker"]
+fn huge_messages_and_other_websites_are_refused() {
+    let team = new_team();
+    let (mut ann, key, _) = drive(team, 1, "Ann", false);
+    let mut viewer = watch("Vic", &key);
+    wait_for_watching(&mut viewer, &["Vic"]);
+    // The server may hang up before it has all arrived.
+    let _ = ann.send(Message::text("é".repeat(8 << 20)));
+    assert!(matches!(close_code(&mut ann), Some(1008) | None));
+    wait_for_team(&mut viewer, |state| state.drivers.is_empty());
+
+    let mut request = format!("ws://{HOST}{PUBLISH_PATH}")
+        .into_client_request()
+        .unwrap();
+    let protocols = format!("{SUBPROTOCOL}, {}", join(team, 1, "Ann", false));
+    let headers = request.headers_mut();
+    headers.insert("Sec-WebSocket-Protocol", protocols.parse().unwrap());
+    headers.insert("CF-Connecting-IP", new_ip().parse().unwrap());
+    headers.insert("Origin", "https://elsewhere.example".parse().unwrap());
+    let stream = TcpStream::connect(HOST).unwrap();
+    let error = tungstenite::client(request, stream)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("403"), "{error}");
 }

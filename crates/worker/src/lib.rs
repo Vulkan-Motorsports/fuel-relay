@@ -3,6 +3,7 @@
 
 mod hub;
 
+use fuel_relay_core::access::{address, is_key};
 use fuel_relay_core::protocol::{Join, PUBLISH_PATH, SUBPROTOCOL, WATCH_PATH, decode_name};
 use worker::{
     Context, Env, Headers, Method, Request, RequestInit, Response, Result, console_error, event,
@@ -29,8 +30,14 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         return Response::error("Expected a WebSocket", 426);
     }
 
+    // Browsers always send this and the app never does. Without the check, any website could make
+    // its visitors' browsers join as drivers.
+    if path == PUBLISH_PATH && !header(&req, "Origin")?.is_empty() {
+        return Response::error("Only for the app", 403);
+    }
+
     // Cloudflare sets this header itself, so a visitor can't fake it.
-    let ip = header(&req, "CF-Connecting-IP")?;
+    let ip = address(&header(&req, "CF-Connecting-IP")?);
     let limiter = env.rate_limiter("CONNECTIONS")?;
     if !limiter.limit(ip.clone()).await?.success {
         return Response::error("Too many connections, wait a minute", 429);
@@ -45,7 +52,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         offered.next().and_then(Join::decode).map(Ask::Join)
     } else {
         let offered: Vec<&str> = offered.collect();
-        let keys = offered.iter().filter(|text| decode_name(text).is_none());
+        let keys = offered.iter().filter(|text| is_key(text));
         let keys = keys.take(MAX_KEYS).map(|key| (*key).to_owned()).collect();
         let name = offered.iter().find_map(|text| decode_name(text));
         name.map(|name| Ask::Watch { name, keys })

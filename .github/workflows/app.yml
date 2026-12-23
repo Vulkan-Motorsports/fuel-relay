@@ -17,7 +17,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Check the version and relay address
         if: github.ref_type == 'tag'
@@ -46,15 +46,21 @@ jobs:
         env:
           RELEASE_URL: ${{ github.ref_type == 'tag' && vars.FUEL_RELAY_URL || '' }}
         run: |
-          if [ -n "$RELEASE_URL" ]; then export FUEL_RELAY_URL="$RELEASE_URL"; fi
+          if [ -n "$RELEASE_URL" ]; then
+            export FUEL_RELAY_URL="$RELEASE_URL"
+            # Where released copies look for newer versions.
+            export FUEL_RELAY_RELEASES="https://github.com/$GITHUB_REPOSITORY/releases"
+          fi
           cargo release-app --locked
           mkdir dist
           cp target/release/fuel-relay.exe dist/
           cd dist
-          ./fuel-relay.exe --help
+          # The updater asks a new version the same question before installing it.
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' ../Cargo.toml | head -1)
+          [ "$(./fuel-relay.exe --version | tr -d '\r')" = "$version" ]
           sha256sum fuel-relay.exe > fuel-relay.exe.sha256
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuel-relay
           path: dist
@@ -66,11 +72,19 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # For signing the build record.
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: fuel-relay
           path: dist
+      # A signed record that this workflow built the file: gh attestation verify
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/fuel-relay.exe
+      # The app installs only releases published here, by github-actions[bot].
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
