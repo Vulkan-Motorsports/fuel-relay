@@ -1,3 +1,7 @@
+[registry]
+# Hijacked packages are usually found within days, so skip anything newer. Needs Cargo 1.100.
+global-min-publish-age = "14 days"
+
 [alias]
 # Builds the driver app without this PC's folder names in it.
 release-app = "run -q -p fuel-relay-tools --bin private-build -- cargo build --release -p fuel-relay-client"

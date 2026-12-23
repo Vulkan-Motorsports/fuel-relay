@@ -105,6 +105,18 @@ updater, so its users must download 0.1.1 by hand before the relay is deployed.
 Every later version must keep answering `--version` with just its number. The updater checks that before
 installing it.
 
+## Dependencies
+
+A hijacked package is usually found within days, so nothing here should be less than 14 days old.
+
+- `Cargo.lock` and `package-lock.json` fix every version by checksum. Builds use `--locked` and `npm ci`.
+- `.cargo/config.toml` and `crates/worker/.npmrc` make updates skip newer versions. That needs Cargo 1.100
+  and npm 11.10. Older ones only print a warning, so check the dates by hand.
+- npm install scripts are off, and GitHub Actions are fixed to a commit rather than a tag.
+- Take a newer version early only for a security fix, and say why in the pull request.
+- Not covered: `worker-build` downloads `esbuild`, `binaryen` and `wasm-bindgen` at versions it chooses, over
+  https but without a checksum of its own. They only run on the PC that deploys.
+
 ## Check usage
 
 After the first real session, compare the hub's requests, duration and rows written in the
