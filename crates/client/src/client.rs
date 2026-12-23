@@ -20,6 +20,8 @@ const MAX_LAPS_PER_MESSAGE: usize = 50;
 /// The relay's limit for a name.
 const MAX_NAME_BYTES: usize = 64;
 
+const LITRES_PER_GALLON: f32 = 3.785_411_8;
+
 const NOT_DRIVING: Sample = Sample {
     is_on_track: false,
     is_replay: false,
@@ -46,6 +48,7 @@ struct Stint {
     sample: Sample,
     race: Option<RaceLeft>,
     tank: Option<f32>,
+    gallons: bool,
 }
 
 #[derive(Debug)]
@@ -237,6 +240,7 @@ impl Client {
             sample,
             race: frame.race,
             tank: session.tank,
+            gallons: frame.gallons,
         });
     }
 
@@ -375,11 +379,17 @@ impl Client {
             Some(at) => format!("sent {} s ago", now.saturating_sub(at).as_secs()),
             None => "sending".into(),
         };
+        let (unit, size) = if stint.gallons {
+            ("gal", LITRES_PER_GALLON)
+        } else {
+            ("L", 1.0)
+        };
         format!(
-            "Fuel {fuel:.1} | {} laps left | per lap {} / {} (3 / 10) | {sent}",
+            "Fuel {:.1} {unit} | {} laps left | per lap {} / {} (3 / 10) | {sent}",
+            fuel / size,
             number(self.tracker.laps_left(fuel), 1),
-            number(burn.short(), 2),
-            number(burn.long(), 2),
+            number(burn.short().map(|used| used / size), 2),
+            number(burn.long().map(|used| used / size), 2),
         )
     }
 }
@@ -486,6 +496,7 @@ mod tests {
             },
             session_num: 0,
             race: None,
+            gallons: false,
             session: Session {
                 sub_session_id: 7,
                 team_racing: true,
@@ -670,6 +681,20 @@ mod tests {
         let update = relay.update(&mut client, 410);
         assert_eq!((&*update.car, update.laps.len()), ("7-9-2", 0));
         assert_eq!(client.tracker.burn().short(), None);
+    }
+
+    #[test]
+    fn the_status_follows_the_sims_units() {
+        let (mut client, relay) = start();
+        let mut frame = at(3, 37.854_12);
+        step(&mut client, 0, &frame);
+        relay.accept(true);
+        for (gallons, expected) in [(false, "Fuel 37.9 L |"), (true, "Fuel 10.0 gal |")] {
+            frame.gallons = gallons;
+            step(&mut client, 1, &frame);
+            let status = client.status(Duration::from_secs(1), true);
+            assert!(status.starts_with(expected), "{status}");
+        }
     }
 
     #[test]

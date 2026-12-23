@@ -27,7 +27,7 @@ const SESSION_LEN: usize = 4096;
 const ROWS: usize = 32 * 1024;
 const ROW_LEN: usize = 64;
 /// Name, SDK type and offset in the row.
-const VARS: [(&str, i32, usize); 12] = [
+const VARS: [(&str, i32, usize); 13] = [
     ("Speed", 4, 0),
     ("FuelLevel", 4, 4),
     ("LapCompleted", 2, 8),
@@ -40,6 +40,7 @@ const VARS: [(&str, i32, usize); 12] = [
     ("SessionLapsTotal", 2, 40),
     ("SessionState", 2, 44),
     ("LapDistPct", 4, 48),
+    ("DisplayUnits", 2, 52),
 ];
 
 struct FakeSim {
@@ -178,6 +179,7 @@ fn values(frame: Option<Frame>) -> Option<(i32, f32, String)> {
     let sample = frame.sample;
     assert!(sample.is_driving() && sample.team_session && !sample.on_pit_road);
     assert_eq!((sample.speed, frame.session_num), (60.0, 2));
+    assert!(frame.gallons);
     let race = frame.race.unwrap();
     assert_eq!(
         (race.time, race.laps, race.into_lap),

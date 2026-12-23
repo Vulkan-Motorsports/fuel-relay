@@ -191,6 +191,8 @@ converting it needs `DriverCarFuelKgPerLtr`.
 
 - **Fuel per lap:** the level when `LapCompleted` goes up, minus the level the next time it does. The
   sim detects the finish line, so we don't.
+- **Units:** everything is stored and sent in litres. The page has its own litres/US gallons choice, and
+  the app follows iRacing's `DisplayUnits`.
 - **Skipped laps:** any lap that touched pit road, gained fuel, included a tow or reset, or
   wasn't seen from start to finish. Caution laps are kept but flagged.
 - **Rolling windows:** the last 3, 5 and 10 clean laps. There is no whole-race average.

@@ -12,6 +12,8 @@ const CLOSE_REPLACED = 4001;
 const CLOSE_FULL = 4002;
 const CLOSE_UNKNOWN = 4003;
 
+const LITRES_PER_GALLON = 3.785411784;
+
 const $ = (id) => document.getElementById(id);
 const cars = new Map();
 const teams = new Map();
@@ -19,6 +21,7 @@ const teams = new Map();
 const sections = new Map();
 let keys = JSON.parse(localStorage.getItem("keys") ?? "[]");
 let name = localStorage.getItem("name") ?? "";
+let unit = localStorage.getItem("unit") ?? (navigator.language === "en-US" ? "gal" : "L");
 let full = [];
 let socket = null;
 let lastConnect = Number(sessionStorage.getItem("lastConnect") ?? 0);
@@ -142,6 +145,9 @@ function element(tag, className, text) {
 
 const number = (value, digits) => (value == null ? "–" : value.toFixed(digits));
 
+// iRacing and the relay always use litres.
+const inUnit = (litres) => (litres == null || unit === "L" ? litres : litres / LITRES_PER_GALLON);
+
 function age(ms) {
   const seconds = Math.max(0, Math.round(ms / 1000));
   if (seconds < 60) return `${seconds} s ago`;
@@ -155,7 +161,7 @@ function finish(car) {
   if (car.fuel_to_add === 0) return `${laps}, no more fuel needed`;
   const stops = car.stops == null ? "" : car.stops === 1 ? ", 1 stop" : `, ${car.stops} stops`;
   // Rounded up, because rounding down could leave the car short.
-  return `${laps}, add ${number(Math.ceil(car.fuel_to_add * 10) / 10, 1)}${stops}`;
+  return `${laps}, add ${number(Math.ceil(inUnit(car.fuel_to_add) * 10) / 10, 1)} ${unit}${stops}`;
 }
 
 function carCard(car) {
@@ -170,7 +176,7 @@ function carCard(car) {
     element("h3", "", `${car.team_name} · ${car.driver}`),
     element("p", "detail", `${where}, ${age(old)}`),
     laps,
-    element("p", "", `Fuel ${number(car.fuel, 1)}`),
+    element("p", "", `Fuel ${number(inUnit(car.fuel), 1)} ${unit}`),
     element("p", "finish", finish(car)),
     averages(car),
   );
@@ -179,6 +185,7 @@ function carCard(car) {
 
 function averages(car) {
   const list = element("dl", "averages", "");
+  list.setAttribute("aria-label", `Fuel per lap in ${unit}`);
   for (const [label, value] of [
     ["Last lap", car.last_lap],
     ["3 laps", car.short_average],
@@ -186,7 +193,7 @@ function averages(car) {
     ["10 laps", car.long_average],
   ]) {
     const item = element("div", "", "");
-    item.append(element("dt", "", label), element("dd", "", number(value, 2)));
+    item.append(element("dt", "", label), element("dd", "", number(inUnit(value), 2)));
     list.append(item);
   }
   return list;
@@ -289,6 +296,12 @@ function render() {
 const keyFromLink = (text) => text.slice(text.lastIndexOf("#") + 1).trim();
 
 $("name").value = name;
+$("unit").value = unit;
+$("unit").addEventListener("change", (event) => {
+  unit = event.target.value;
+  localStorage.setItem("unit", unit);
+  render();
+});
 $("settings").addEventListener("submit", (event) => {
   event.preventDefault();
   const key = keyFromLink($("key").value);

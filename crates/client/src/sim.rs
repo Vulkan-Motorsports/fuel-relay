@@ -45,6 +45,8 @@ const TYPE_DOUBLE: i32 = 5;
 
 /// `irsdk_StateRacing`: from the green flag to the chequered flag. Practice counts too.
 const STATE_RACING: i32 = 4;
+/// `DisplayUnits`: 0 is English, 1 is metric.
+const ENGLISH_UNITS: i32 = 0;
 /// iRacing's values for "no limit" are 32767 laps and a week.
 const UNLIMITED_LAPS: i32 = 32_767;
 const UNLIMITED_TIME: f64 = 500_000.0;
@@ -64,6 +66,8 @@ pub struct Frame {
     pub sample: Sample,
     pub session_num: i32,
     pub race: Option<RaceLeft>,
+    /// The user has iRacing set to English units. Values here stay in litres.
+    pub gallons: bool,
     pub session: Session,
 }
 
@@ -123,6 +127,7 @@ struct Vars {
     total_laps: usize,
     state: usize,
     into_lap: usize,
+    units: usize,
 }
 
 impl Reader {
@@ -166,6 +171,7 @@ impl Reader {
                 },
                 session_num: i32::from_le_bytes(self.bytes(self.vars.session_num)),
                 race: self.race(),
+                gallons: i32::from_le_bytes(self.bytes(self.vars.units)) == ENGLISH_UNITS,
                 session,
             });
         } else if now.saturating_sub(self.tick_changed) > FROZEN_AFTER {
@@ -274,6 +280,7 @@ impl Vars {
             total_laps: find("SessionLapsTotal", TYPE_INT, 4)?,
             state: find("SessionState", TYPE_INT, 4)?,
             into_lap: find("LapDistPct", TYPE_FLOAT, 4)?,
+            units: find("DisplayUnits", TYPE_INT, 4)?,
         })
     }
 }
