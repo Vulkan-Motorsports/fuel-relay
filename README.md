@@ -3,7 +3,7 @@
 Live fuel calculator for iRacing teams. A small background app on each driver's PC reads
 fuel data from iRacing and relays it through a Cloudflare Worker, so the whole team can see it.
 
-**Status:** the Worker and viewer page run locally. The Windows client is next.
+**Status:** the Worker, viewer page and driver app run locally. Next is a test in a live session.
 
 - [How it works](docs/architecture.md)
 - [Running and deploying the Worker](docs/deploy.md)

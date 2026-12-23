@@ -56,7 +56,8 @@ pub struct LapUse {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Update {
     pub reason: Reason,
-    /// Identifies the car within the team: `SubSessionID` and `TeamID`.
+    /// Identifies the car within the team: `SubSessionID`, `TeamID` and `SessionNum`,
+    /// joined by dashes.
     pub car: String,
     pub driver: String,
     pub lap: i32,

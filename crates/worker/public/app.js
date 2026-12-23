@@ -164,9 +164,14 @@ function teamSection(id, teamName, connected) {
   for (let slot = 0; slot < TEAM_SLOTS; slot++) {
     slots.append(names[slot] ? element("li", "", names[slot]) : element("li", "free", "Free"));
   }
-  const teamCars = [...cars.values()]
-    .filter((car) => car.team === id)
-    .sort((a, b) => b.updated_at - a.updated_at);
+  // A car has separate data for practice, qualifying and race. Show only the newest.
+  const newest = new Map();
+  for (const car of cars.values()) {
+    if (car.team !== id) continue;
+    const event = car.car.slice(0, car.car.lastIndexOf("-"));
+    if (!(newest.get(event)?.updated_at > car.updated_at)) newest.set(event, car);
+  }
+  const teamCars = [...newest.values()].sort((a, b) => b.updated_at - a.updated_at);
   const grid = element("div", "cars", "");
   grid.append(...teamCars.map(carCard));
   if (connected) section.append(slots);

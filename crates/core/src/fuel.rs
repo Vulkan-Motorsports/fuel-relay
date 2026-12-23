@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 
+use crate::protocol::LapUse;
 use crate::telemetry::Sample;
 
 /// Reacts quickly. Decides how many laps are left in the tank.
@@ -63,26 +64,34 @@ struct LapInProgress {
 }
 
 impl FuelTracker {
-    pub fn update(&mut self, sample: &Sample) {
+    /// Returns the lap that just finished, if it was clean.
+    pub fn update(&mut self, sample: &Sample) -> Option<LapUse> {
         if !sample.is_driving() {
             self.lap = None;
-            return;
+            return None;
         }
         let Some(lap) = &mut self.lap else {
             self.lap = Some(LapInProgress::new(sample, false));
-            return;
+            return None;
         };
         if sample.on_pit_road || sample.fuel > lap.last_fuel + REFUEL_STEP {
             lap.clean = false;
         }
         lap.last_fuel = sample.fuel;
 
-        if sample.lap_completed != lap.lap_completed {
-            if lap.clean && sample.lap_completed == lap.lap_completed + 1 {
-                self.burn.push(lap.start_fuel - sample.fuel);
-            }
-            *lap = LapInProgress::new(sample, !sample.on_pit_road);
+        if sample.lap_completed == lap.lap_completed {
+            return None;
         }
+        let used = lap.start_fuel - sample.fuel;
+        let usable = lap.clean && sample.lap_completed == lap.lap_completed + 1 && used > 0.0;
+        *lap = LapInProgress::new(sample, !sample.on_pit_road);
+        usable.then(|| {
+            self.burn.push(used);
+            LapUse {
+                lap: sample.lap_completed,
+                used,
+            }
+        })
     }
 
     pub fn burn(&self) -> &RollingBurn {
@@ -124,7 +133,9 @@ mod tests {
 
     fn track(samples: &[Sample]) -> FuelTracker {
         let mut tracker = FuelTracker::default();
-        samples.iter().for_each(|s| tracker.update(s));
+        for sample in samples {
+            tracker.update(sample);
+        }
         tracker
     }
 

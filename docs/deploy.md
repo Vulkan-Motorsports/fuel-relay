@@ -1,7 +1,7 @@
 # Running and deploying the Worker
 
 You need Rust with the `wasm32-unknown-unknown` target, and Node.js for Cloudflare's `wrangler`
-tool. Drivers and viewers need neither.
+tool. Drivers only need `fuel-relay.exe`, and viewers only a browser.
 
 ## Run it locally
 
@@ -18,7 +18,7 @@ Open <http://localhost:8787/#dev-a-view>. The first build takes a few minutes.
 With the Worker running, test it from the repo root:
 
 ```
-cargo test -p fuel-relay-tools -- --ignored
+cargo test -p fuel-relay-tools -p fuel-relay-client -- --ignored
 ```
 
 ## Deploy it
@@ -52,12 +52,29 @@ To add a team later, repeat steps 1 and 3.
 
 ## Share it
 
-- **Drivers** get the driver key. It can also watch.
+- **Drivers** get `fuel-relay.exe` and the driver link: `https://<address>/#<driver key>`. It also
+  works in a browser for watching, so give it only to drivers.
 - **Teammates** get a link: `https://<address>/#<viewer key>`. For several teams, separate the keys
   with commas. They enter their name once, and the page remembers both. Each team has 8 slots.
 
 To replace a leaked key, remove the team's entry from `secrets.json`, add the team again and
 redeploy. A redeploy also disconnects everyone, so old connections don't stay open.
+
+## Driver app
+
+Build it from the repo root:
+
+```
+cargo build --release -p fuel-relay-client
+```
+
+The result is `target/release/fuel-relay.exe`. It asks for the driver link the first time, then
+remembers it in `%APPDATA%\FuelRelay`. Each driver leaves it running. It sends only while they are
+in the car in a team session.
+
+- `fuel-relay --setup` enters a new link.
+- `fuel-relay --solo` also sends outside team sessions, for trying it out. It uses the shared daily
+  allowance.
 
 ## Check usage
 

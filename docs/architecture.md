@@ -1,7 +1,8 @@
 # Architecture
 
-Researched 2026-12-22. Status: the sending rules, Worker, hub and a basic viewer
-page exist. The Windows client doesn't yet, and nothing is deployed.
+Researched 2026-12-22. Status: the sending rules, Worker, hub, a basic viewer
+page and the driver's Windows client exist. The client hasn't been tried in a live session, it
+doesn't show teammates' fuel yet, and nothing is deployed.
 
 ## Overview
 
@@ -191,7 +192,8 @@ converting it needs `DriverCarFuelKgPerLtr`.
 - **Fuel to add:** laps to finish x 10-lap average + margin - level, capped by free tank space.
   Usable tank is `DriverCarFuelMaxLtr` x `DriverCarMaxFuelPct` (to be confirmed live).
 
-Laps are stored under session + car + lap number. After a dropout the client can resend them
+Laps are stored under car + lap number. The car's ID is `SubSessionID`, `TeamID` and `SessionNum`,
+because laps start again from 1 in practice, qualifying and race. After a dropout the client can resend them
 without creating duplicates.
 
 ## Layout
@@ -204,6 +206,14 @@ crates/tools/    team key generator and end-to-end tests
 ```
 
 The client uses the Windows TLS stack (`native-tls`), which avoids a C toolchain dependency.
+
+**Client behaviour:**
+
+- Reads iRacing 10 times a second. After 10 seconds without new values it treats the sim as closed.
+- Connects only when there is something to send, and disconnects when the driver leaves the car.
+- Waits for each answer, then at least 5 seconds. After a failure it waits 10 to 60 seconds, or 2
+  minutes if the relay refused it, then sends the newest values and every unconfirmed lap.
+- Only one copy runs per PC.
 
 ## Milestones
 
