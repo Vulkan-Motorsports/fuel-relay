@@ -1,21 +1,21 @@
 # Architecture
 
 Researched 2026-12-22. Status: the sending rules, Worker, hub, a basic viewer
-page and the driver's Windows client exist. The client hasn't been tried in a live session, it
-doesn't show teammates' fuel yet, and nothing is deployed.
+page and the driver's Windows client exist. The client hasn't been tried in a live session, and
+nothing is deployed.
 
 ## Overview
 
 ```
 Driver's PC                      Cloudflare                        Teammates
 iRacing shared memory
-  -> fuel-relay client  --wss-->  Worker -> Durable Object  --wss-->  fuel-relay client
-     (Rust, publishing)           (Rust)    (one shared hub)          or web page
+  -> fuel-relay client  --wss-->  Worker -> Durable Object  --wss-->  web page
+     (Rust, publishing)           (Rust)    (one shared hub)
 ```
 
 iRacing gives live fuel only to the client of whoever is driving. That client publishes to
-the Worker, and everyone else pulls the data from the Worker. The same app does both jobs and
-switches automatically, so nobody needs a browser open. The web page is an extra.
+the Worker with no browser open, and everyone else sees it on the web page. The client only sends.
+Viewing is always in the browser.
 
 ## Decisions
 
@@ -25,7 +25,7 @@ A client that isn't driving has no live fuel data (confirmed by the team), so it
 `FuelLevel` is never used or sent.
 
 - **Driving** (`IsOnTrack` true, `IsReplayPlaying` false, `TeamRacing` set): publish.
-- **Not driving:** send nothing, and receive the team's live fuel from the Worker.
+- **Not driving:** send nothing. The team's live fuel is on the web page.
 
 `IsOnTrack` is true only for the user who is in the car, so extra open clients send nothing. Requiring a team session stops teammates practising alone from using the allowance.
 
@@ -127,8 +127,7 @@ The rules are in `crates/core/src/budget.rs`.
 
 Sending to viewers is free, but every connection and every message from a viewer counts.
 
-- **Looking** means the page is visible, and either has focus or has the cursor over it. For the
-  desktop client, the same applies to its window.
+- **Looking** means the page is visible, and either has focus or has the cursor over it.
 - After 30 seconds of not looking, the page disconnects. The delay stops quick tab switches from
   costing a request each. While disconnected it receives nothing and costs nothing.
 - On return it reconnects, which costs one request, and gets the latest state at once.
@@ -221,11 +220,11 @@ The client uses the Windows TLS stack (`native-tls`), which avoids a C toolchain
    terminal. Add `--record` so real sessions can be replayed in tests.
    *Done when the numbers match the in-car fuel display over a stint that includes a pit stop.*
 2. **Relay.** Worker, Durable Object and a basic viewer page.
-   *Done when a teammate who isn't driving sees live fuel in the client and on a phone, and a
+   *Done when a teammate who isn't driving sees live fuel in a browser and on a phone, and a
    network dropout loses no laps.*
 3. **Team race.** Driver swaps, stint history, several cars.
    *Done when a real two-driver session keeps one continuous history.*
-4. **Easy to install.** Signed single `.exe`, tray icon, start with Windows, in-game overlay.
+4. **Easy to install.** Signed single `.exe`, tray icon, start with Windows.
 
 **Measure in milestone 2:** real daily usage in the Cloudflare dashboard, against the table above.
 
