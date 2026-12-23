@@ -156,7 +156,8 @@ comes from iRacing and is shown beside the team name on the car.
 - While a teammate drives, iRacing shows only the driver's name and gives this user as an ID. The client
   remembers its user's name from when they last drove, and shows `Driver <ID>` until then.
 - Trade-off: team IDs aren't secret, so a modified client could pose as a teammate and get the link.
-  iRacing offers nothing that proves membership. Requiring a shared password would close this.
+  iRacing offers nothing that proves membership. A shared password would close this, but every
+  driver would have to enter it, so we chose to do without.
 - Anyone with the link can watch and pick.
 - The page sends its key in the `Sec-WebSocket-Protocol` header, the only one a browser can set. In the
   link it comes after the `#`, so it isn't in the page request.
@@ -214,7 +215,7 @@ without creating duplicates.
 crates/core/     message types and fuel maths; no I/O, runs everywhere
 crates/client/   Windows app: reader, lap tracking, upload
 crates/worker/   Worker, hub and static viewer page
-crates/tools/    end-to-end tests
+crates/tools/    end-to-end tests, and a build wrapper that keeps local paths out
 ```
 
 The client uses the Windows TLS stack (`native-tls`), which avoids a C toolchain dependency.

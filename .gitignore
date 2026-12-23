@@ -9,6 +9,7 @@ build/
 !.dev.vars.example
 
 # Local
+.claude/launch.json
 .env*
 .claude/settings.local.json
 

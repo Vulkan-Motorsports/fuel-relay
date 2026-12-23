@@ -1,0 +1,3 @@
+[alias]
+# Builds the driver app without this PC's folder names in it.
+release-app = "run -q -p fuel-relay-tools --bin private-build -- cargo build --release -p fuel-relay-client"

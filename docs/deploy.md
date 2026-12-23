@@ -59,8 +59,11 @@ all share one daily allowance.
 Build it from the repo root:
 
 ```
-cargo build --release -p fuel-relay-client
+cargo release-app
 ```
+
+Always build it this way before sharing it. A plain `cargo build` puts your PC's folder names, and so
+usually your user name, inside the file.
 
 The result is `target/release/fuel-relay.exe`. It keeps only the user's own iRacing name, in
 `%APPDATA%\FuelRelay`.
