@@ -13,10 +13,10 @@ use crate::race::RaceLeft;
 pub const SUBPROTOCOL: &str = "fuel-relay";
 pub const PUBLISH_PATH: &str = "/ws/publish";
 pub const WATCH_PATH: &str = "/ws/watch";
-/// POST a [`NewTeam`] to get its [`TeamKeys`].
+/// POST a [`NewTeam`] to get its [`TeamKey`].
 pub const CREATE_PATH: &str = "/api/teams";
-/// POST a [`ReplaceKeys`] to get new [`TeamKeys`] and turn off the old ones.
-pub const REPLACE_PATH: &str = "/api/teams/replace-keys";
+/// POST a [`ReplaceKey`] to get a new [`TeamKey`] and turn off the old one.
+pub const REPLACE_PATH: &str = "/api/teams/replace-key";
 /// The hub closes a connection that sends a longer message.
 pub const MAX_MESSAGE_BYTES: usize = 4096;
 
@@ -64,17 +64,16 @@ pub struct NewTeam {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub struct ReplaceKeys {
-    /// The team's current driver key.
+pub struct ReplaceKey {
+    /// The team's current key.
     pub key: String,
 }
 
-/// Shown once. The hub keeps only hashes.
+/// Lets its holder both send and watch. Shown once, because the hub keeps only a hash.
 #[derive(Debug, Serialize, Deserialize)]
-pub struct TeamKeys {
+pub struct TeamKey {
     pub name: String,
-    pub driver_key: String,
-    pub viewer_key: String,
+    pub key: String,
 }
 
 /// Fuel used on one clean lap.

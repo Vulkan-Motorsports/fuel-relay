@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use fuel_relay_core::protocol::{
     Ack, CLOSE_FULL, CLOSE_REPLACED, CLOSE_UNKNOWN, CREATE_PATH, CarState, LapUse, NewTeam,
-    PUBLISH_PATH, Packet, REPLACE_PATH, ReplaceKeys, SUBPROTOCOL, TEAM_SLOTS, TeamKeys, Update,
+    PUBLISH_PATH, Packet, REPLACE_PATH, ReplaceKey, SUBPROTOCOL, TEAM_SLOTS, TeamKey, Update,
     WATCH_PATH, encode_name,
 };
 use fuel_relay_core::publish::Reason;
@@ -134,8 +134,7 @@ fn update(car: &str, driver: &str, reason: Reason) -> Update {
 fn wrong_keys_are_rejected() {
     for (path, protocols, status) in [
         (PUBLISH_PATH, "nope".to_owned(), "401"),
-        (PUBLISH_PATH, "dev-a-view".to_owned(), "401"),
-        (WATCH_PATH, "dev-a-view".to_owned(), "400"),
+        (WATCH_PATH, "dev-a".to_owned(), "400"),
     ] {
         let error = connect_from(&new_ip(), path, &protocols).unwrap_err();
         assert!(error.contains(status), "{path} {protocols}: {error}");
@@ -168,46 +167,44 @@ fn create_team(ip: &str, name: &str) -> (u16, String) {
 }
 
 /// The JSON object in a body, which may be sent in chunks.
-fn team_keys(body: &str) -> TeamKeys {
+fn team_key(body: &str) -> TeamKey {
     let json = &body[body.find('{').unwrap()..=body.rfind('}').unwrap()];
     serde_json::from_str(json).unwrap()
 }
 
 #[test]
 #[ignore = "needs a running Worker"]
-fn a_new_team_works_until_its_keys_are_replaced() {
+fn a_new_team_works_until_its_key_is_replaced() {
     let ip = new_ip();
     let (status, body) = create_team(&ip, " Łódź Racing ");
     assert_eq!(status, 200, "{body}");
-    let old = team_keys(&body);
+    let old = team_key(&body);
     assert_eq!(old.name, "Łódź Racing");
 
-    let mut viewer = watch("Zoë Ł", &old.viewer_key);
+    let mut viewer = watch("Zoë Ł", &old.key);
     wait_for_watchers(&mut viewer, &["Zoë Ł"]);
-    let mut driver = drive(&old.driver_key);
+    let mut driver = drive(&old.key);
     send(&mut driver, &update("car-1", "Ann", Reason::StartedDriving));
     assert_eq!(next_change(&mut viewer, "car-1").team_name, "Łódź Racing");
-    assert!(connect_from(&new_ip(), PUBLISH_PATH, &old.viewer_key).is_err());
 
-    // A viewer key can't replace anything.
     let replace = |key: &str| {
-        let body = serde_json::to_string(&ReplaceKeys { key: key.into() }).unwrap();
+        let body = serde_json::to_string(&ReplaceKey { key: key.into() }).unwrap();
         post(&new_ip(), REPLACE_PATH, "application/json", &body)
     };
-    assert_eq!(replace(&old.viewer_key).0, 401);
-    let (status, body) = replace(&old.driver_key);
+    assert_eq!(replace("nope").0, 401);
+    let (status, body) = replace(&old.key);
     assert_eq!(status, 200, "{body}");
-    let new = team_keys(&body);
+    let new = team_key(&body);
     assert_eq!(close_code(&mut viewer), Some(1000));
     assert_eq!(close_code(&mut driver), Some(1000));
-    assert!(connect_from(&new_ip(), PUBLISH_PATH, &old.driver_key).is_err());
-    let mut stale = watch("Zoë Ł", &old.viewer_key);
+    assert!(connect_from(&new_ip(), PUBLISH_PATH, &old.key).is_err());
+    let mut stale = watch("Zoë Ł", &old.key);
     assert_eq!(close_code(&mut stale), Some(CLOSE_UNKNOWN));
 
     // The team keeps its cars.
-    let mut viewer = watch("Zoë Ł", &new.viewer_key);
+    let mut viewer = watch("Zoë Ł", &new.key);
     assert_eq!(receive_packet(&mut viewer).unwrap().cars.len(), 1);
-    drive(&new.driver_key);
+    drive(&new.key);
 }
 
 #[test]
@@ -229,14 +226,14 @@ fn creating_teams_is_limited() {
 #[ignore = "needs a running Worker"]
 fn a_stint_reaches_only_the_right_viewers() {
     let car = format!("stint-{}", unique());
-    let mut ours = watch("Ours", "dev-a-view");
-    let mut both = watch("Both", "dev-a-view, dev-b-view");
-    let mut rival = watch("Rival", "dev-b-view");
+    let mut ours = watch("Ours", "dev-a");
+    let mut both = watch("Both", "dev-a, dev-b");
+    let mut rival = watch("Rival", "dev-b");
     for viewer in [&mut ours, &mut both, &mut rival] {
         receive_packet(viewer).expect("the first packet");
     }
 
-    let mut alice = drive("dev-a-publish");
+    let mut alice = drive("dev-a");
     send(&mut alice, &update(&car, "Alice", Reason::StartedDriving));
     assert_eq!(next_change(&mut ours, &car).driver, "Alice");
     assert_eq!(next_change(&mut both, &car).driver, "Alice");
@@ -286,14 +283,14 @@ fn a_stint_reaches_only_the_right_viewers() {
     };
     send(&mut alice, &live);
     assert_eq!(next_change(&mut ours, &car).fuel, Some(7.0));
-    let mut late = watch("Late", "dev-a-view");
+    let mut late = watch("Late", "dev-a");
     let first = receive_packet(&mut late).unwrap();
     let seen = first.cars.iter().find(|state| state.car == car).unwrap();
     assert_eq!(seen.fuel, Some(7.0));
     assert!(first.cars.iter().all(|state| state.team == "dev-a"));
 
     // Bob takes over before Alice's last message arrives. It must not mark the car empty.
-    let mut bob = drive("dev-a-publish");
+    let mut bob = drive("dev-a");
     let takeover = Update {
         fuel: Some(90.0),
         ..update(&car, "Bob", Reason::StartedDriving)
@@ -325,18 +322,18 @@ fn a_stint_reaches_only_the_right_viewers() {
 fn slots_are_named_limited_and_freed() {
     let names: Vec<String> = (1..=TEAM_SLOTS).map(|n| format!("Mate {n}")).collect();
     let expected: Vec<&str> = names.iter().map(String::as_str).collect();
-    let mut viewers: Vec<Socket> = names.iter().map(|name| watch(name, "dev-c-view")).collect();
+    let mut viewers: Vec<Socket> = names.iter().map(|name| watch(name, "dev-c")).collect();
     wait_for_watchers(&mut viewers[0], &expected);
 
-    let mut extra = watch("Extra", "dev-c-view");
+    let mut extra = watch("Extra", "dev-c");
     assert_eq!(close_code(&mut extra), Some(CLOSE_FULL));
 
     // A full team doesn't stop someone watching their other team.
-    let mut partly = watch("Partly", "dev-b-view, dev-c-view");
+    let mut partly = watch("Partly", "dev-b, dev-c");
     assert_eq!(receive_packet(&mut partly).unwrap().full, ["dev-c"]);
 
     // The same person in another tab takes over their own slot, even when the team is full.
-    let mut second_tab = watch("mate 8", "dev-c-view");
+    let mut second_tab = watch("mate 8", "dev-c");
     assert_eq!(close_code(&mut viewers[7]), Some(CLOSE_REPLACED));
     receive_packet(&mut second_tab).expect("the first packet");
 
@@ -345,7 +342,7 @@ fn slots_are_named_limited_and_freed() {
     close_code(&mut viewers[6]);
     let left = [&expected[..6], &["mate 8"]].concat();
     wait_for_watchers(&mut viewers[0], &left);
-    let mut newcomer = watch("Newcomer", "dev-c-view");
+    let mut newcomer = watch("Newcomer", "dev-c");
     receive_packet(&mut newcomer).expect("the first packet");
 }
 
@@ -364,26 +361,26 @@ fn repeated_connections_are_refused() {
 #[ignore = "needs a running Worker"]
 fn misbehaving_clients_are_blocked() {
     let assert_blocked = |ip: &str| {
-        let error = connect_from(ip, PUBLISH_PATH, "dev-b-publish").unwrap_err();
+        let error = connect_from(ip, PUBLISH_PATH, "dev-b").unwrap_err();
         assert!(error.contains("429"), "{error}");
     };
 
     let ip = new_ip();
-    let protocols = format!("{}, dev-b-view", encode_name("Chatty"));
+    let protocols = format!("{}, dev-b", encode_name("Chatty"));
     let mut viewer = connect_from(&ip, WATCH_PATH, &protocols).unwrap();
     viewer.send(Message::text("hello")).unwrap();
     assert_eq!(close_code(&mut viewer), Some(1008));
     assert_blocked(&ip);
 
     let ip = new_ip();
-    let mut garbage = connect_from(&ip, PUBLISH_PATH, "dev-b-publish").unwrap();
+    let mut garbage = connect_from(&ip, PUBLISH_PATH, "dev-b").unwrap();
     garbage.send(Message::text("{}")).unwrap();
     assert_eq!(close_code(&mut garbage), Some(1008));
     assert_blocked(&ip);
 
     let ip = new_ip();
     let car = format!("spam-{}", unique());
-    let mut spammer = connect_from(&ip, PUBLISH_PATH, "dev-b-publish").unwrap();
+    let mut spammer = connect_from(&ip, PUBLISH_PATH, "dev-b").unwrap();
     let text = serde_json::to_string(&update(&car, "Spammer", Reason::Lap)).unwrap();
     let acks = (0..20)
         .take_while(|_| {

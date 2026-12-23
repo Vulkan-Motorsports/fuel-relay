@@ -13,7 +13,7 @@ cp .dev.vars.example .dev.vars
 npm run dev
 ```
 
-Open <http://localhost:8787/#dev-a-view>. The first build takes a few minutes.
+Open <http://localhost:8787/#dev-a>. The first build takes a few minutes.
 
 With the Worker running, test it from the repo root:
 
@@ -40,15 +40,20 @@ cargo test -p fuel-relay-tools -p fuel-relay-client -- --ignored
 
 ## Add a team
 
-Open the address, type a team name and press **Create team**. The page shows two links **once**:
+Open the address, type a team name and press **Create team**. The page shows the team link **once**.
+Send it to everyone in the team. Each person then:
 
-- **Driver link:** for drivers. They paste it into `fuel-relay.exe`. It also works in a browser for
-  watching, so give it only to drivers.
-- **Viewer link:** for everyone else. They open it, enter their name once, and the page remembers
-  both. Each team has 8 slots. Opening a second team's link adds that team.
+1. Starts `fuel-relay.exe` once.
+2. Opens the team link in a browser and enters their name.
+3. Presses **Connect the app on this PC**, lets the browser open Fuel Relay, and presses Enter in
+   its window.
 
-If a link leaks, use **Replace a team's links** on the page with the current driver link. If the
-driver link is lost, create a new team.
+After that they only leave the app running. Whoever is in the car sends, and driver swaps need no
+clicks. Someone who only watches can skip steps 1 and 3. Each team has 8 slots for watching.
+Opening a second team's link adds that team to the page.
+
+If the link leaks, use **Replace a team's link** on the page, then everyone opens the new one and
+connects their app again. If nobody has the link any more, create a new team.
 
 There is room for 12 teams. Change `MAX_TEAMS` in `wrangler.toml` and redeploy for more, but they all
 share one daily allowance.
@@ -61,11 +66,12 @@ Build it from the repo root:
 cargo build --release -p fuel-relay-client
 ```
 
-The result is `target/release/fuel-relay.exe`. It asks for the driver link the first time, then
-remembers it in `%APPDATA%\FuelRelay`. Each driver leaves it running. It sends only while they are
-in the car in a team session.
+The result is `target/release/fuel-relay.exe`. It sends only while its user is in the car in a team
+session. It remembers the team link in `%APPDATA%\FuelRelay`. The link can also be pasted into its
+window instead of using the page's button. To uninstall, delete the program, that folder and the
+registry key `HKCU\Software\Classes\fuel-relay`.
 
-- `fuel-relay --setup` enters a new link.
+- `fuel-relay --setup` joins another team.
 - `fuel-relay --solo` also sends outside team sessions, for trying it out. It uses the shared daily
   allowance.
 

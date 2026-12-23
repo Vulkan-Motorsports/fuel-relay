@@ -1,4 +1,9 @@
-//! The driver link: `https://<address>/#<driver key>`.
+//! The team link: `https://<address>/#<team key>`.
+
+use std::path::Path;
+use std::{fs, io};
+
+pub const APP_SCHEME: &str = "fuel-relay:";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Link {
@@ -11,6 +16,8 @@ pub struct Link {
 impl Link {
     pub fn parse(text: &str) -> Result<Self, &'static str> {
         let text = text.trim();
+        // The page's button opens the app with the link behind the app's own scheme.
+        let text = text.strip_prefix(APP_SCHEME).unwrap_or(text);
         let (tls, rest) = if let Some(rest) = text.strip_prefix("https://") {
             (true, rest)
         } else if let Some(rest) = text.strip_prefix("http://") {
@@ -42,6 +49,22 @@ impl Link {
             key: key.into(),
         })
     }
+
+    pub fn load(path: &Path) -> Option<Self> {
+        Self::parse(&fs::read_to_string(path).ok()?).ok()
+    }
+
+    /// Swaps the file in whole, because a running copy may be reading it.
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if let Some(folder) = path.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        let scheme = if self.tls { "https" } else { "http" };
+        let text = format!("{scheme}://{}:{}/#{}", self.host, self.port, self.key);
+        let new = path.with_extension("new");
+        fs::write(&new, text)?;
+        fs::rename(new, path)
+    }
 }
 
 #[cfg(test)]
@@ -54,7 +77,13 @@ mod tests {
         assert_eq!((link.host.as_str(), link.port), ("fuel.example.dev", 443));
         assert_eq!((link.key.as_str(), link.tls), ("abc-123", true));
         assert_eq!(Link::parse("http://localhost:8787/#k").unwrap().port, 8787);
+        assert_eq!(
+            Link::parse("fuel-relay:https://fuel.example.dev/#abc-123").unwrap(),
+            link
+        );
         for bad in [
+            "fuel-relay:",
+            "fuel-relay:http://fuel.example.dev/#k",
             "",
             "fuel.example.dev/#k",
             "http://fuel.example.dev/#k",
@@ -66,5 +95,18 @@ mod tests {
         ] {
             assert!(Link::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_saved_link_comes_back_the_same() {
+        let folder = std::env::temp_dir().join(format!("fuel-relay-test-{}", std::process::id()));
+        let path = folder.join("team-link.txt");
+        assert_eq!(Link::load(&path), None);
+        for text in ["https://fuel.example.dev/#a", "http://localhost:8787/#b"] {
+            let link = Link::parse(text).unwrap();
+            link.save(&path).unwrap();
+            assert_eq!(Link::load(&path), Some(link));
+        }
+        fs::remove_dir_all(folder).unwrap();
     }
 }

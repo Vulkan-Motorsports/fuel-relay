@@ -5,8 +5,8 @@ mod hub;
 
 use fuel_relay_core::access::hash_key;
 use fuel_relay_core::protocol::{
-    CREATE_PATH, MAX_TEAM_NAME_CHARS, NewTeam, PUBLISH_PATH, REPLACE_PATH, ReplaceKeys,
-    SUBPROTOCOL, WATCH_PATH, clean_name, decode_name,
+    CREATE_PATH, MAX_TEAM_NAME_CHARS, NewTeam, PUBLISH_PATH, REPLACE_PATH, ReplaceKey, SUBPROTOCOL,
+    WATCH_PATH, clean_name, decode_name,
 };
 use worker::{
     Context, Env, Headers, Method, Request, RequestInit, Response, Result, console_error, event,
@@ -84,9 +84,9 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
                 .and_then(|team| clean_name(&team.name, MAX_TEAM_NAME_CHARS))
                 .map(|name| Ask::Create { name })
         } else {
-            serde_json::from_str::<ReplaceKeys>(&body)
+            serde_json::from_str::<ReplaceKey>(&body)
                 .ok()
-                .map(|replace| Ask::ReplaceKeys {
+                .map(|replace| Ask::ReplaceKey {
                     key: hash_key(&replace.key),
                 })
         };

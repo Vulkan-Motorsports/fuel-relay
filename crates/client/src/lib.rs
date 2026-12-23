@@ -2,6 +2,7 @@
 
 pub mod client;
 pub mod link;
+pub mod protocol_handler;
 pub mod session;
 pub mod sim;
 pub mod uploader;

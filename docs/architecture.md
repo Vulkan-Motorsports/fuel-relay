@@ -134,8 +134,8 @@ Sending to viewers is free, but every connection and every message from a viewer
 - While paused, the page dims and shows the age of its data, so old numbers never look live.
 - Viewers never send messages. The hub disconnects one that does.
 
-**One packet, chosen teams.** A viewer picks teams from those it has a view key for. On connecting it
-gets one packet covering all of them, then only the cars that change. Teams it has no key for are
+**One packet, chosen teams.** A viewer picks teams from those it has a link for. On connecting it
+gets one packet covering all of them, then only the cars that change. Teams it has no link for are
 never sent, because fuel data is useful to rivals.
 
 **Named slots.** Each team has 8 slots for viewers, and everyone watching a team sees the names in
@@ -146,13 +146,18 @@ comes from iRacing and is shown beside the team name on the car.
 
 ### 6. Access and spam
 
-- Two long random keys per team: one to publish, one to view. People only see them as a driver
-  link and a viewer link.
-- Anyone can create a team on the page and gets both links once. The hub stores only hashes, in
-  SQLite, so a new team needs no redeploy. The driver link can replace both links if one leaks.
+- One long random key per team, which people only see as a team link. Everyone in the team is a
+  driver, so the same link watches on the page and connects the app. iRacing decides who sends:
+  only the app of the person in the car has live data, so only that one sends.
+- Trade-off: anyone with the link can also send fuel for the team, or replace its link.
+- Anyone can create a team on the page and sees its link once. The hub stores only a hash, in
+  SQLite, so a new team needs no redeploy. The link can be replaced if it leaks.
+- The page hands its link to the app through a `fuel-relay:` address, which the app registers for
+  the current Windows user each time it starts. Any website could open such an address, so the app
+  asks before it changes team.
 - Trade-off: the hub checks the keys, so a wrong one costs a hub request. The limit per address
   bounds that, and the page stops retrying when its link is unknown.
-- The viewer link carries its key after the `#`, so it isn't sent in the page request. The
+- The team link carries its key after the `#`, so it isn't sent in the page request. The
   page sends it in the `Sec-WebSocket-Protocol` header, the only one a browser can set.
 
 | Abuse | What stops it |
@@ -213,6 +218,7 @@ The client uses the Windows TLS stack (`native-tls`), which avoids a C toolchain
 
 **Client behaviour:**
 
+- Looks for a new team link every 2 seconds, so joining from the page switches an open app.
 - Reads iRacing 10 times a second. After 10 seconds without new values it treats the sim as closed.
 - Connects only when there is something to send, and disconnects when the driver leaves the car.
 - Waits for each answer, then at least 5 seconds. After a failure it waits 10 to 60 seconds, or 2

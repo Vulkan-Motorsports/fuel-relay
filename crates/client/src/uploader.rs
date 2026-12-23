@@ -48,6 +48,14 @@ impl Uploader {
     }
 }
 
+/// Connects once to see whether the relay accepts this link.
+pub fn check(link: &Link) -> Result<(), Failure> {
+    let mut socket = connect(link)?;
+    let _ = socket.close(None);
+    while socket.read().is_ok() {}
+    Ok(())
+}
+
 fn run(link: &Link, inbox: &Receiver<Update>, outbox: &Sender<Event>) {
     let mut connection: Option<Socket> = None;
     loop {
@@ -123,7 +131,7 @@ fn connect(link: &Link) -> Result<Socket, Failure> {
         Ok((socket, _)) => Ok(socket),
         Err(HandshakeError::Failure(Error::Http(response))) => {
             let message = match response.status().as_u16() {
-                401 => "the relay doesn't know this driver key".into(),
+                401 => "the relay doesn't know this team link".into(),
                 429 => "the relay is refusing connections for now".into(),
                 status => format!("the relay answered with error {status}"),
             };

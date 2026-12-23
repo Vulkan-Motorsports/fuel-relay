@@ -33,7 +33,8 @@ function takeKeysFromLink() {
   const found = location.hash.slice(1).split(",").filter((key) => /^[A-Za-z0-9-]+$/.test(key));
   if (!found.length) return;
   history.replaceState(null, "", location.pathname);
-  save(name, [...keys, ...found]);
+  // The link opened last is the one the app gets.
+  save(name, [...keys.filter((key) => !found.includes(key)), ...found]);
 }
 
 function save(nextName, nextKeys) {
@@ -219,6 +220,7 @@ function render() {
   // Only touch the text when it changes, or screen readers repeat it every second.
   if ($("status").textContent !== status) $("status").textContent = status;
   $("resume").hidden = !stopped;
+  $("app").hidden = !keys.length || !navigator.userAgent.includes("Windows");
 
   const teams = new Map();
   for (const team of watchers.values()) teams.set(team.team, team.team_name);
@@ -228,10 +230,11 @@ function render() {
 }
 
 // Accepts a whole link or just its key.
+const teamLink = (key) => `${location.origin}/#${key}`;
 const keyFromLink = (text) => text.slice(text.lastIndexOf("#") + 1).trim();
 
-// Asks for a team's keys and shows them as links. They can't be fetched again later.
-async function requestLinks(form, path, body) {
+// Asks for a team's key and shows it as a link. It can't be fetched again later.
+async function requestLink(form, path, body) {
   const button = form.querySelector("button");
   button.disabled = true;
   $("problem").textContent = "";
@@ -244,12 +247,11 @@ async function requestLinks(form, path, body) {
     if (!response.ok) throw new Error(await response.text());
     const team = await response.json();
     form.reset();
-    $("links-title").textContent = `Links for ${team.name}`;
-    $("driver-link").value = `${location.origin}/#${team.driver_key}`;
-    $("viewer-link").value = `${location.origin}/#${team.viewer_key}`;
-    $("links").hidden = false;
-    $("links-title").focus();
-    save(name, [...keys, team.viewer_key]);
+    $("link-title").textContent = `Link for ${team.name}`;
+    $("link").value = teamLink(team.key);
+    $("new-link").hidden = false;
+    $("link-title").focus();
+    save(name, [...keys.filter((key) => key !== body.key), team.key]);
   } catch (error) {
     $("problem").textContent = error instanceof TypeError ? "Couldn't reach Fuel Relay. Try again" : error.message;
   } finally {
@@ -260,34 +262,33 @@ async function requestLinks(form, path, body) {
 $("name").value = name;
 $("create").addEventListener("submit", (event) => {
   event.preventDefault();
-  requestLinks(event.target, "/api/teams", { name: $("team-name").value });
+  requestLink(event.target, "/api/teams", { name: $("team-name").value });
 });
 $("replace").addEventListener("submit", (event) => {
   event.preventDefault();
-  if (!confirm("Replace this team's links? The old ones stop working straight away.")) return;
-  requestLinks(event.target, "/api/teams/replace-keys", { key: keyFromLink($("old-link").value) });
+  if (!confirm("Replace this team's link? The old one stops working straight away.")) return;
+  requestLink(event.target, "/api/teams/replace-key", { key: keyFromLink($("old-link").value) });
 });
-for (const button of document.querySelectorAll("[data-copy]")) {
-  button.addEventListener("click", async () => {
-    const field = $(button.dataset.copy);
-    field.select();
-    try {
-      await navigator.clipboard.writeText(field.value);
-      button.textContent = "Copied";
-    } catch {
-      button.textContent = "Press Ctrl+C";
-    }
-    setTimeout(() => { button.textContent = "Copy"; }, 2000);
-  });
-}
-$("links-done").addEventListener("click", () => {
-  $("links").hidden = true;
-  $("driver-link").value = $("viewer-link").value = "";
+$("copy").addEventListener("click", async () => {
+  $("link").select();
+  try {
+    await navigator.clipboard.writeText($("link").value);
+    $("copy").textContent = "Copied";
+  } catch {
+    $("copy").textContent = "Press Ctrl+C";
+  }
+  setTimeout(() => { $("copy").textContent = "Copy"; }, 2000);
 });
+$("link-done").addEventListener("click", () => {
+  $("new-link").hidden = true;
+  $("link").value = "";
+});
+// Windows opens the driver app for this kind of address, once the app has been started before.
+$("connect-app").addEventListener("click", () => { location.href = `fuel-relay:${teamLink(keys.at(-1))}`; });
 $("settings").addEventListener("submit", (event) => {
   event.preventDefault();
   const key = keyFromLink($("key").value);
-  save($("name").value, key ? [...keys, key] : keys);
+  save($("name").value, key ? [...keys.filter((old) => old !== key), key] : keys);
   $("key").value = "";
 });
 $("forget").addEventListener("click", () => save(name, []));

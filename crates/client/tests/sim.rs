@@ -216,7 +216,7 @@ fn a_stint_reaches_a_viewer() {
     let mut request = format!("ws://127.0.0.1:8787{WATCH_PATH}")
         .into_client_request()
         .unwrap();
-    let protocols = format!("{SUBPROTOCOL}, {}, dev-a-view", encode_name("Client test"));
+    let protocols = format!("{SUBPROTOCOL}, {}, dev-a", encode_name("Client test"));
     request
         .headers_mut()
         .insert("Sec-WebSocket-Protocol", protocols.parse().unwrap());
@@ -244,7 +244,7 @@ fn a_stint_reaches_a_viewer() {
     let name = "Local\\FuelRelayTestRelay";
     let mut sim = FakeSim::start(name, sub_session);
     let mut reader = Sim::new(name);
-    let link = Link::parse("http://127.0.0.1:8787/#dev-a-publish").unwrap();
+    let link = Link::parse("http://127.0.0.1:8787/#dev-a").unwrap();
     let mut client = Client::new(Uploader::start(link), false);
     let mut run = |sim: &mut FakeSim, seconds: f32, lap: i32, fuel: f32, on_track: bool| {
         let until = Instant::now() + Duration::from_secs_f32(seconds);
