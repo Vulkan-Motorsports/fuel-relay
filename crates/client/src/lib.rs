@@ -5,4 +5,5 @@ pub mod device;
 pub mod relay;
 pub mod session;
 pub mod sim;
+pub mod update;
 pub mod uploader;

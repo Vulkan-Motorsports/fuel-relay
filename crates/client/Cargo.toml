@@ -14,7 +14,9 @@ path = "src/main.rs"
 fuel-relay-core.workspace = true
 getrandom = "0.4"
 serde_json.workspace = true
+sha2 = "0.10"
 tungstenite = { version = "0.27", features = ["native-tls"] }
+ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",

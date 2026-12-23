@@ -27,6 +27,9 @@ const SILENT_FOR: Duration = Duration::from_secs(45);
 /// Far more than the relay ever sends.
 const MAX_ANSWER_BYTES: usize = 64 * 1024;
 
+/// What the person at the PC sees when the relay no longer understands this version.
+pub const OUTDATED: &str = "the relay needs a newer Fuel Relay app";
+
 type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 
 #[derive(Debug)]
@@ -219,7 +222,7 @@ fn connect(relay: &Relay, join: &Join) -> Result<Connection, Failure> {
         }
         Err(HandshakeError::Failure(Error::Http(response))) => {
             let message = match response.status().as_u16() {
-                400 => "the relay needs a newer Fuel Relay app".into(),
+                400 => OUTDATED.into(),
                 429 => "the relay is full or busy, trying again in 2 minutes".into(),
                 status => format!("the relay answered with error {status}"),
             };

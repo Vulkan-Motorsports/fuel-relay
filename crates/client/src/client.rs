@@ -12,7 +12,7 @@ use fuel_relay_core::telemetry::Sample;
 
 use crate::session::Session;
 use crate::sim::Frame;
-use crate::uploader::{Command, Event, Failure, Uploader};
+use crate::uploader::{Command, Event, Failure, OUTDATED, Uploader};
 
 const FIRST_RETRY: Duration = Duration::from_secs(10);
 const MAX_RETRY: Duration = Duration::from_secs(60);
@@ -128,6 +128,15 @@ impl Client {
     pub fn team(&self) -> Option<(&str, &str)> {
         let team = self.team.as_ref()?;
         Some((&team.name, team.key.as_deref()?))
+    }
+
+    /// Whether the relay has refused this version.
+    pub fn is_outdated(&self) -> bool {
+        self.problem.as_deref() == Some(OUTDATED)
+    }
+
+    pub fn is_driving(&self) -> bool {
+        self.driving
     }
 
     /// Call several times a second. `now` is monotonic time.

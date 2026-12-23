@@ -94,8 +94,16 @@ git push origin v0.1.1
 GitHub tests the code, builds the app and publishes it with its SHA-256 checksum. It refuses if the tag and
 version differ, or if `FUEL_RELAY_URL` isn't set.
 
-When the messages between the app and the relay change, deploy the relay first. Older apps then say that the
-relay needs a newer app. Version 0.1.1 was such a change.
+Released apps install a newer release by themselves, so **whatever you publish runs on every driver's PC**.
+Keep two-factor login on for every GitHub account that can write to this repository.
+
+When the messages between the app and the relay change, publish the app first if it still works with the old
+relay, then deploy the relay. Apps that the relay refuses look for an update every 5 minutes, unless their
+driver is in the car. Don't do this during a race. For 0.1.1, publish the app first. Version 0.1.0 has no
+updater, so its users must download 0.1.1 by hand before the relay is deployed.
+
+Every later version must keep answering `--version` with just its number. The updater checks that before
+installing it.
 
 ## Check usage
 

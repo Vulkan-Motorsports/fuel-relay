@@ -46,12 +46,18 @@ jobs:
         env:
           RELEASE_URL: ${{ github.ref_type == 'tag' && vars.FUEL_RELAY_URL || '' }}
         run: |
-          if [ -n "$RELEASE_URL" ]; then export FUEL_RELAY_URL="$RELEASE_URL"; fi
+          if [ -n "$RELEASE_URL" ]; then
+            export FUEL_RELAY_URL="$RELEASE_URL"
+            # Where released copies look for newer versions.
+            export FUEL_RELAY_RELEASES="https://github.com/$GITHUB_REPOSITORY/releases"
+          fi
           cargo release-app --locked
           mkdir dist
           cp target/release/fuel-relay.exe dist/
           cd dist
-          ./fuel-relay.exe --help
+          # The updater asks a new version the same question before installing it.
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' ../Cargo.toml | head -1)
+          [ "$(./fuel-relay.exe --version | tr -d '\r')" = "$version" ]
           sha256sum fuel-relay.exe > fuel-relay.exe.sha256
 
       - uses: actions/upload-artifact@v7

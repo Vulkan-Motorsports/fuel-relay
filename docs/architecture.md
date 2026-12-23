@@ -240,6 +240,14 @@ The client uses the Windows TLS stack (`native-tls`), which avoids a C toolchain
   minutes if the relay refused it, then joins again and sends the newest values. Unconfirmed laps follow, the
   newest first and 10 at a time. No answer for 90 seconds counts as a failure too.
 - Only one copy runs per PC.
+- **Updates itself** from the repository's GitHub releases (`update.rs`), so a relay change can't strand
+  anyone. Only release builds do this; the workflow gives them the address. It installs only a higher
+  version, over https, after checking the SHA-256 and that the new file runs and reports that version. The
+  old file is kept until the new one has started.
+- It looks at startup, then every 6 hours while iRacing is closed, or every 5 minutes if the relay refuses
+  this version. The new version opens a window, so it never happens while driving.
+- Trade-off: whoever controls the repository controls every driver's app. The checksum sits beside the app, so
+  it only catches damage. A separate signing key would help, but someone would have to keep it safe offline.
 
 ## Milestones
 
