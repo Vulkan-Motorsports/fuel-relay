@@ -242,12 +242,15 @@ The client uses the Windows TLS stack (`native-tls`), which avoids a C toolchain
 - Only one copy runs per PC.
 - **Updates itself** from the repository's GitHub releases (`update.rs`), so a relay change can't strand
   anyone. Only release builds do this; the workflow gives them the address. It installs only a higher
-  version, over https, after checking the SHA-256 and that the new file runs and reports that version. The
-  old file is kept until the new one has started.
+  version, over https, after checking the SHA-256 that GitHub recorded and that the new file runs and reports
+  that version. The old file is kept until the new one has started.
+- **Only files from a runner.** GitHub's API says who published a release and who uploaded each file. Both must
+  be `github-actions[bot]`, so a file that a person adds or swaps by hand is refused.
 - It looks at startup, then every 6 hours while iRacing is closed, or every 5 minutes if the relay refuses
   this version. The new version opens a window, so it never happens while driving.
-- Trade-off: whoever controls the repository controls every driver's app. The checksum sits beside the app, so
-  it only catches damage. A separate signing key would help, but someone would have to keep it safe offline.
+- Trade-off: someone who can push a tag or change the workflow can still have a runner build a bad app.
+  Closing that needs a signing key kept offline. The workflow also signs a public record of each build, which
+  the app doesn't check but anyone can.
 
 ## Milestones
 

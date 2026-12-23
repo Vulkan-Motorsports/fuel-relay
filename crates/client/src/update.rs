@@ -1,7 +1,8 @@
 //! Replaces the app with the newest release.
 //!
-//! Everything comes over https from the repository that built this copy. The checksum catches a
-//! damaged download. It can't catch a release published by someone who broke into the repository.
+//! Everything comes over https from the repository that built this copy. A release counts only if a
+//! GitHub runner published it and uploaded the app, so a file that a person adds by hand is refused.
+//! That doesn't help against someone who can change the repository's workflow or push a tag.
 
 use std::error::Error;
 use std::ffi::OsStr;
@@ -13,6 +14,7 @@ use std::time::Duration;
 use std::{env, fmt, fs, io, ptr, thread};
 
 use fuel_relay_core::protocol::hex;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use ureq::Agent;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
@@ -28,6 +30,9 @@ const CHECK_WITHIN: Duration = Duration::from_secs(8);
 const DOWNLOAD_WITHIN: Duration = Duration::from_secs(90);
 /// The app is under 1 MB.
 const MAX_BYTES: u64 = 20 << 20;
+const APP: &str = "fuel-relay.exe";
+/// Who GitHub says did what a workflow did. People's names can't contain brackets.
+const RUNNER: &str = "github-actions[bot]";
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -155,18 +160,38 @@ fn agent(releases: &str, within: Duration, redirects: u32) -> Agent {
 
 fn download(releases: &str, version: Version) -> Result<Vec<u8>> {
     let agent = agent(releases, DOWNLOAD_WITHIN, 5);
-    let get = |name: &str, limit| {
-        let mut answer = agent
-            .get(format!("{releases}/download/v{version}/{name}"))
-            .call()?;
+    let get = |address: &str, limit| {
+        let mut answer = agent.get(address).call()?;
         answer.body_mut().with_config().limit(limit).read_to_vec()
     };
-    let expected = get("fuel-relay.exe.sha256", 1024)?;
-    let bytes = get("fuel-relay.exe", MAX_BYTES)?;
-    if expected.get(..64) != Some(hex(&Sha256::digest(&bytes)).as_bytes()) {
+    let release = get(&details(releases, version), 1 << 20)?;
+    let expected = made_by_runner(&serde_json::from_slice(&release)?)?;
+    let bytes = get(&format!("{releases}/download/v{version}/{APP}"), MAX_BYTES)?;
+    if expected != format!("sha256:{}", hex(&Sha256::digest(&bytes))) {
         return Err("the download is damaged".into());
     }
     Ok(bytes)
+}
+
+/// Where GitHub describes a release.
+fn details(releases: &str, version: Version) -> String {
+    let api = releases.replacen("https://github.com/", "https://api.github.com/repos/", 1);
+    format!("{api}/tags/v{version}")
+}
+
+/// The app's fingerprint, if a runner published the release and uploaded the app.
+fn made_by_runner(release: &Value) -> Result<String> {
+    let runner = |who: &Value| who["login"] == RUNNER && who["type"] == "Bot";
+    let assets = release["assets"].as_array().ok_or("no files")?;
+    let app = assets
+        .iter()
+        .find(|asset| asset["name"] == APP)
+        .ok_or("the app is missing")?;
+    if !runner(&release["author"]) || !runner(&app["uploader"]) {
+        return Err("it wasn't built by GitHub".into());
+    }
+    let digest = app["digest"].as_str().ok_or("no fingerprint")?;
+    Ok(digest.to_owned())
 }
 
 /// Makes sure the new version runs on this PC, and really is that version. Otherwise it could
@@ -207,10 +232,19 @@ mod tests {
 
     use super::*;
 
-    const APP: &[u8] = b"a new app";
+    const FILE: &[u8] = b"a new app";
 
-    /// Stands in for GitHub: a release `tag`, and a checksum for `checked`.
+    /// Stands in for GitHub: a release `tag`, and a fingerprint for `checked`.
     fn github(tag: &'static str, checked: &'static [u8]) -> String {
+        github_with(tag, checked, RUNNER, RUNNER)
+    }
+
+    fn github_with(
+        tag: &'static str,
+        checked: &'static [u8],
+        author: &'static str,
+        uploader: &'static str,
+    ) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let releases = format!("http://{}/releases", listener.local_addr().unwrap());
         let link = format!("{releases}/tag/{tag}");
@@ -223,10 +257,21 @@ mod tests {
                 let path = asked.split(' ').nth(1).unwrap();
                 let (status, body) = match path {
                     "/releases/latest" => ("302 Found", vec![]),
-                    "/releases/download/v9.0.0/fuel-relay.exe" => ("200 OK", APP.to_vec()),
-                    "/releases/download/v9.0.0/fuel-relay.exe.sha256" => {
-                        let line = format!("{} *fuel-relay.exe\n", hex(&Sha256::digest(checked)));
-                        ("200 OK", line.into())
+                    "/releases/download/v9.0.0/fuel-relay.exe" => ("200 OK", FILE.to_vec()),
+                    "/releases/tags/v9.0.0" => {
+                        let person = |login: &str| {
+                            let kind = if login == RUNNER { "Bot" } else { "User" };
+                            serde_json::json!({ "login": login, "type": kind })
+                        };
+                        let release = serde_json::json!({
+                            "author": person(author),
+                            "assets": [{
+                                "name": APP,
+                                "uploader": person(uploader),
+                                "digest": format!("sha256:{}", hex(&Sha256::digest(checked))),
+                            }],
+                        });
+                        ("200 OK", release.to_string().into())
                     }
                     _ => ("404 Not Found", vec![]),
                 };
@@ -250,19 +295,32 @@ mod tests {
             ("v1.9.0", None),
             ("v1.8.12", None),
         ] {
-            assert_eq!(newer(&github(tag, APP), current).unwrap(), expected);
+            assert_eq!(newer(&github(tag, FILE), current).unwrap(), expected);
         }
         for tag in ["v2.0", "v2.0.0-beta", "v2.0.0/../x", "v+2.0.0", "2.0.0"] {
-            assert!(newer(&github(tag, APP), current).is_err(), "{tag}");
+            assert!(newer(&github(tag, FILE), current).is_err(), "{tag}");
         }
     }
 
     #[test]
     fn a_damaged_or_missing_download_is_refused() {
         let version = Version(9, 0, 0);
-        assert_eq!(download(&github("v9.0.0", APP), version).unwrap(), APP);
+        assert_eq!(download(&github("v9.0.0", FILE), version).unwrap(), FILE);
         assert!(download(&github("v9.0.0", b"something else"), version).is_err());
-        assert!(download(&github("v9.0.1", APP), Version(9, 0, 1)).is_err());
+        assert!(download(&github("v9.0.1", FILE), Version(9, 0, 1)).is_err());
+    }
+
+    #[test]
+    fn a_file_added_by_a_person_is_refused() {
+        for (author, uploader) in [("owner", RUNNER), (RUNNER, "owner"), ("owner", "owner")] {
+            let releases = github_with("v9.0.0", FILE, author, uploader);
+            let error = download(&releases, Version(9, 0, 0)).unwrap_err();
+            assert_eq!(error.to_string(), "it wasn't built by GitHub");
+        }
+        assert_eq!(
+            details("https://github.com/team/app/releases", Version(1, 2, 3)),
+            "https://api.github.com/repos/team/app/releases/tags/v1.2.3"
+        );
     }
 
     #[test]
@@ -271,13 +329,13 @@ mod tests {
         fs::create_dir_all(&folder).unwrap();
         let app = folder.join("fuel-relay.exe");
         fs::write(&app, "the old app").unwrap();
-        install(&github("v9.0.0", APP), Version(9, 0, 0), &app).unwrap_err();
+        install(&github("v9.0.0", FILE), Version(9, 0, 0), &app).unwrap_err();
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
 
         let new = folder.join("fuel-relay.new");
-        fs::write(&new, APP).unwrap();
+        fs::write(&new, FILE).unwrap();
         swap(&app, &new).unwrap();
-        assert_eq!(fs::read(&app).unwrap(), APP);
+        assert_eq!(fs::read(&app).unwrap(), FILE);
         // This one doesn't start, so the old app comes back.
         restart(&app, "").unwrap_err();
         assert_eq!(fs::read(&app).unwrap(), b"the old app");

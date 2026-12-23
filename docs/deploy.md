@@ -102,7 +102,14 @@ relay, then deploy the relay. Apps that the relay refuses look for an update eve
 driver is in the car. Don't do this during a race. For 0.1.1, publish the app first. Version 0.1.0 has no
 updater, so its users must download 0.1.1 by hand before the relay is deployed.
 
-Every later version must keep answering `--version` with just its number. The updater checks that before
+Don't add or replace files on a release by hand, because the apps refuse them. To check that a runner built a
+file:
+
+```
+gh attestation verify fuel-relay.exe --repo Vulkan-Motorsports/fuel-relay
+```
+
+This works from 0.1.1. Every later version must keep answering `--version` with just its number. The updater checks that before
 installing it.
 
 ## Dependencies

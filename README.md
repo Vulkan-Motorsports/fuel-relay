@@ -33,7 +33,8 @@ The team goes offline when the last app leaves the session.
 
 **Updates:** a released app looks for a newer version on this repository's releases page when it starts, and
 every 6 hours while iRacing is closed. It installs it and reopens in a new window. It never does this while
-you're in the car. Start it with `--no-update` to turn this off. Version 0.1.0 can't update itself, so replace
+you're in the car. It installs only files that GitHub's own build machines made and uploaded, never one that a
+person added by hand. Start it with `--no-update` to turn this off. Version 0.1.0 can't update itself, so replace
 that one by hand.
 
 To try it alone, start it with `fuel-relay --solo`.
