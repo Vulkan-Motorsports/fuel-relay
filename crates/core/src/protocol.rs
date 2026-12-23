@@ -1,22 +1,17 @@
 //! JSON messages between clients, the hub and viewers.
 //!
-//! Keys travel in the `Sec-WebSocket-Protocol` header after [`SUBPROTOCOL`], because browsers
-//! can't set any other header on a WebSocket. They never appear in a URL. A viewer's name
-//! travels the same way, encoded by [`encode_name`]. Viewers send no messages at all.
+//! Viewers' keys travel in the `Sec-WebSocket-Protocol` header after [`SUBPROTOCOL`], because
+//! browsers can't set any other header on a WebSocket. They never appear in a URL. A viewer's
+//! name and a client's [`Join`] travel the same way, in hex.
 
 use serde::{Deserialize, Serialize};
 
-use crate::access::hex;
 use crate::publish::Reason;
 use crate::race::RaceLeft;
 
 pub const SUBPROTOCOL: &str = "fuel-relay";
 pub const PUBLISH_PATH: &str = "/ws/publish";
 pub const WATCH_PATH: &str = "/ws/watch";
-/// POST a [`NewTeam`] to get its [`TeamKey`].
-pub const CREATE_PATH: &str = "/api/teams";
-/// POST a [`ReplaceKey`] to get a new [`TeamKey`] and turn off the old one.
-pub const REPLACE_PATH: &str = "/api/teams/replace-key";
 /// The hub closes a connection that sends a longer message.
 pub const MAX_MESSAGE_BYTES: usize = 4096;
 
@@ -31,13 +26,11 @@ pub const CLOSE_UNKNOWN: u16 = 4003;
 
 const NAME_PREFIX: &str = "name.";
 pub const MAX_NAME_CHARS: usize = 24;
-pub const MAX_TEAM_NAME_CHARS: usize = 32;
+const JOIN_PREFIX: &str = "join.";
+const MAX_LABEL_BYTES: usize = 64;
 
-/// `None` if the name isn't fit to show.
-pub fn clean_name(name: &str, max_chars: usize) -> Option<String> {
-    let name = name.trim();
-    let length_ok = (1..=max_chars).contains(&name.chars().count());
-    (length_ok && !name.chars().any(char::is_control)).then(|| name.to_owned())
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Hex, because the header allows only a few characters.
@@ -47,7 +40,13 @@ pub fn encode_name(name: &str) -> String {
 
 /// `None` if this isn't an encoded name, or the name isn't fit to show.
 pub fn decode_name(text: &str) -> Option<String> {
-    let hex = text.strip_prefix(NAME_PREFIX)?;
+    let name = decode(text, NAME_PREFIX)?.trim().to_owned();
+    let length_ok = (1..=MAX_NAME_CHARS).contains(&name.chars().count());
+    (length_ok && !name.chars().any(char::is_control)).then_some(name)
+}
+
+fn decode(text: &str, prefix: &str) -> Option<String> {
+    let hex = text.strip_prefix(prefix)?;
     if !hex.len().is_multiple_of(2) || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
@@ -55,25 +54,89 @@ pub fn decode_name(text: &str) -> Option<String> {
         .step_by(2)
         .map(|start| u8::from_str_radix(&hex[start..start + 2], 16).ok())
         .collect::<Option<Vec<u8>>>()?;
-    clean_name(&String::from_utf8(bytes).ok()?, MAX_NAME_CHARS)
+    String::from_utf8(bytes).ok()
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct NewTeam {
+/// Who a client is, as iRacing reports it. This is what puts a team online.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Join {
+    /// iRacing's `TeamID`. Zero outside team sessions, where the driver is their own team.
+    pub team_id: i64,
+    pub team_name: String,
+    pub driver: Driver,
+}
+
+impl Join {
+    pub fn encode(&self) -> String {
+        let json = serde_json::to_string(self).expect("plain data");
+        format!("{JOIN_PREFIX}{}", hex(json.as_bytes()))
+    }
+
+    pub fn decode(text: &str) -> Option<Self> {
+        let join: Self = serde_json::from_str(&decode(text, JOIN_PREFIX)?).ok()?;
+        (label_ok(&join.team_name) && label_ok(&join.driver.name)).then_some(join)
+    }
+
+    /// The team's ID in the hub.
+    pub fn team(&self) -> String {
+        match self.team_id {
+            0 => format!("solo-{}", self.driver.id),
+            id => id.to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Driver {
+    /// iRacing's `UserID`.
+    pub id: i64,
     pub name: String,
+    pub in_car: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ReplaceKey {
-    /// The team's current key.
-    pub key: String,
+fn label_ok(text: &str) -> bool {
+    (1..=MAX_LABEL_BYTES).contains(&text.len()) && !text.chars().any(char::is_control)
 }
 
-/// Lets its holder both send and watch. Shown once, because the hub keeps only a hash.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct TeamKey {
-    pub name: String,
-    pub key: String,
+/// Driver's client to hub.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FromClient {
+    Update(Update),
+    /// Got in or out of the car while not picked. Sending the name too, because iRacing may
+    /// only show it once they drive.
+    InCar {
+        in_car: bool,
+        name: String,
+    },
+}
+
+impl FromClient {
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::Update(update) => update.is_valid(),
+            Self::InCar { name, .. } => label_ok(name),
+        }
+    }
+}
+
+/// Hub to driver's client.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToClient {
+    /// The team's key, for its link. Always the first message.
+    Joined { key: String },
+    /// Whether this is the driver picked on the page. Only that client sends updates.
+    Picked(bool),
+    /// Answers every message.
+    Ack(Ack),
+}
+
+/// Viewer to hub: shows this driver's fuel from now on.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Pick {
+    pub team: String,
+    pub driver: i64,
 }
 
 /// Fuel used on one clean lap.
@@ -83,7 +146,7 @@ pub struct LapUse {
     pub used: f32,
 }
 
-/// Driver's client to hub.
+/// The picked driver's fuel.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Update {
     pub reason: Reason,
@@ -109,10 +172,9 @@ pub struct Update {
 
 impl Update {
     pub fn is_valid(&self) -> bool {
-        let text_ok = |text: &str| !text.is_empty() && text.len() <= 64;
         let amount_ok = |amount: f32| (0.0..=1000.0).contains(&amount);
-        text_ok(&self.car)
-            && text_ok(&self.driver)
+        label_ok(&self.car)
+            && label_ok(&self.driver)
             && self.fuel.is_none_or(amount_ok)
             && self.laps.iter().all(|lap| amount_ok(lap.used))
             && self.race.is_none_or(|race| race.is_valid())
@@ -121,7 +183,6 @@ impl Update {
     }
 }
 
-/// Hub to driver's client, after every update.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Ack {
     /// Seconds between live updates. `None` means no live updates.
@@ -136,17 +197,22 @@ pub struct Packet {
     /// Hub time in Unix milliseconds, for working out how old each car's data is.
     pub now: u64,
     pub cars: Vec<CarState>,
-    /// Who is watching, for each team where that changed.
-    pub watchers: Vec<Watchers>,
+    /// Who is there, for each team where that changed.
+    pub teams: Vec<TeamState>,
     /// Names of teams that had no free slot. Only in the first packet.
     pub full: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Watchers {
+pub struct TeamState {
     pub team: String,
     pub team_name: String,
-    pub names: Vec<String>,
+    /// Everyone whose app is connected. Empty means the team is offline.
+    pub drivers: Vec<Driver>,
+    /// The driver whose fuel is shown. Their app may have gone.
+    pub picked: Option<i64>,
+    /// Names of the people with the page open.
+    pub watching: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -183,6 +249,29 @@ pub struct CarState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_join_survives_the_header_and_bad_ones_are_refused() {
+        let join = |team_id, team_name: &str| Join {
+            team_id,
+            team_name: team_name.into(),
+            driver: Driver {
+                id: 7,
+                name: "José Núñez".into(),
+                in_car: false,
+            },
+        };
+        let good = join(123456, "Łódź Racing - Team Black  000");
+        assert_eq!(Join::decode(&good.encode()), Some(good.clone()));
+        assert_eq!(
+            (good.team(), join(0, "x").team()),
+            ("123456".into(), "solo-7".into())
+        );
+        for bad in ["", "a\nb", &"x".repeat(65)] {
+            assert_eq!(Join::decode(&join(1, bad).encode()), None, "{bad:?}");
+        }
+        assert_eq!(Join::decode("join.7b7d"), None);
+    }
 
     #[test]
     fn names_survive_the_header_and_bad_ones_are_refused() {

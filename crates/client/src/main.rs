@@ -1,98 +1,99 @@
-//! Fuel Relay for drivers. Leave it running: it sends only while you are in the car.
+//! Fuel Relay for drivers. Leave it running: it goes online with your team in iRacing, and
+//! sends fuel only while you are the picked driver and in the car.
 
 use std::error::Error;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
-use std::{env, ptr, thread};
+use std::{env, fs, ptr, thread};
 
-use fuel_relay_client::client::Client;
-use fuel_relay_client::link::{APP_SCHEME, Link};
-use fuel_relay_client::protocol_handler;
+use fuel_relay_client::client::{Client, OwnName};
+use fuel_relay_client::relay::{self, Relay};
 use fuel_relay_client::sim::{MAP_NAME, Sim};
-use fuel_relay_client::uploader::{self, Uploader};
+use fuel_relay_client::uploader::Uploader;
 use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
 use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 const POLL_EVERY: Duration = Duration::from_millis(100);
-/// How often to look for a new link saved by another copy.
-const LINK_EVERY: Duration = Duration::from_secs(2);
 /// A longer line would wrap in a normal terminal and could not be redrawn in place.
 const LINE_WIDTH: usize = 79;
-const HELP: &str = "fuel-relay [--setup] [--solo]
+const HELP: &str = "fuel-relay [--solo] [--relay ADDRESS]
 
-  --setup  join another team
-  --solo   also send outside team sessions, to try it out";
+  --solo   also work outside team sessions, to try it out
+  --relay  use another relay, such as http://localhost:8787";
 
 fn main() -> ExitCode {
     let Err(error) = run() else {
         return ExitCode::SUCCESS;
     };
     eprintln!("{error}");
-    // The page opens this in its own window, which would close before anyone could read it.
+    // Started by double-click, the window would close before anyone could read it.
     eprintln!("Press Enter to close.");
     let _ = io::stdin().read_line(&mut String::new());
     ExitCode::FAILURE
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
-    let mut setup = false;
     let mut solo = false;
-    let mut offered = None;
-    for argument in env::args().skip(1) {
+    let mut address = relay::DEFAULT.to_owned();
+    let mut arguments = env::args().skip(1);
+    while let Some(argument) = arguments.next() {
         match argument.as_str() {
-            "--setup" => setup = true,
             "--solo" => solo = true,
-            link if link.starts_with(APP_SCHEME) => offered = Some(Link::parse(link)?),
+            "--relay" => address = arguments.next().ok_or("--relay needs an address")?,
             _ => {
                 println!("{HELP}");
                 return Ok(());
             }
         }
     }
-    if let Err(error) = protocol_handler::register() {
-        println!("The page's Connect button won't work: {error}");
-    }
-    let path = PathBuf::from(env::var("APPDATA")?).join("FuelRelay/team-link.txt");
-    let running = already_running();
-    if let Some(link) = offered {
-        join(&link, &path)?;
-        if running {
-            println!("Your open Fuel Relay window is switching to this team.");
-            thread::sleep(Duration::from_secs(4));
-            return Ok(());
-        }
-    } else if running {
+    let relay = Relay::parse(&address)?;
+    if already_running() {
         return Err("Fuel Relay is already running".into());
     }
 
-    let saved = if setup { None } else { Link::load(&path) };
-    let mut link = match saved {
-        Some(link) => link,
-        None => wait_for_link(&path)?,
-    };
-    println!("Fuel Relay, connected to {}. Leave this open.", link.host);
-    let mut client = Client::new(Uploader::start(link.clone()), solo);
-    let mut next_link_check = LINK_EVERY;
+    let name_path = PathBuf::from(env::var("APPDATA")?).join("FuelRelay/name.txt");
+    let mut saved_name = load_name(&name_path);
+    let mut client = Client::new(Uploader::start(relay.clone()), solo, saved_name.clone());
+    println!("Fuel Relay. Leave this open, and press Enter to open your team's page.");
+    let enter = watch_enter();
+
     let mut sim = Sim::new(MAP_NAME);
     let start = Instant::now();
     let mut shown = String::new();
+    let mut announced = String::new();
     loop {
         let now = start.elapsed();
-        if now >= next_link_check {
-            next_link_check = now + LINK_EVERY;
-            if let Some(new) = Link::load(&path).filter(|new| *new != link) {
-                println!("\nSwitched team, connected to {}", new.host);
-                client = Client::new(Uploader::start(new.clone()), solo);
-                link = new;
-                shown.clear();
-            }
-        }
         let frame = sim.poll(now);
         let sim_running = frame.is_some();
         client.step(now, frame);
+
+        if client.own_name() != saved_name.as_ref() {
+            saved_name = client.own_name().cloned();
+            if let Some(name) = &saved_name {
+                // Only a convenience, so carry on without it.
+                let _ = save_name(&name_path, name);
+            }
+        }
+        let pressed = enter.try_iter().count() > 0;
+        if let Some((team, key)) = client.team() {
+            let link = relay.team_link(key);
+            if link != announced {
+                println!("\r{:<LINE_WIDTH$}", format!("Online as {team}. Team link:"));
+                println!("{link}");
+                announced = link;
+                shown.clear();
+            }
+            if pressed {
+                let name = saved_name.as_ref().map(|own| own.name.as_str());
+                open_page(&name.map_or(announced.clone(), |name| relay.own_link(key, name)));
+            }
+        }
+
         let status: String = client
             .status(now, sim_running)
             .chars()
@@ -109,7 +110,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 
 /// Two copies would send everything twice. Windows frees the name when the program ends.
 fn already_running() -> bool {
-    let name: Vec<u16> = "Local\\FuelRelayClient\0".encode_utf16().collect();
+    let name = wide("Local\\FuelRelayClient");
     // SAFETY: `name` ends in a zero and outlives the call.
     unsafe {
         CreateMutexW(ptr::null(), 0, name.as_ptr());
@@ -117,52 +118,50 @@ fn already_running() -> bool {
     }
 }
 
-/// Any website can offer a link, so nothing changes until the person here agrees.
-fn join(link: &Link, path: &Path) -> Result<(), Box<dyn Error>> {
-    if Link::load(path).as_ref() == Some(link) {
-        println!("This PC is already connected to that team.");
-        return Ok(());
-    }
-    println!("Send your fuel to the team at {}?", link.host);
-    print!("Press Enter to connect, or close this window to cancel. ");
-    io::stdout().flush()?;
-    if io::stdin().read_line(&mut String::new())? == 0 {
-        return Err("Cancelled".into());
-    }
-    uploader::check(link).map_err(|failure| format!("Not connected: {}", failure.message))?;
-    link.save(path)?;
-    println!("Connected.");
-    Ok(())
-}
-
-/// Takes a pasted link, or one that the page's button hands to another copy meanwhile.
-fn wait_for_link(path: &Path) -> Result<Link, Box<dyn Error>> {
-    let before = Link::load(path);
-    let (sender, lines) = mpsc::channel();
+fn watch_enter() -> mpsc::Receiver<()> {
+    let (sender, enter) = mpsc::channel();
     thread::spawn(move || {
-        for line in io::stdin().lines().map_while(Result::ok) {
-            if sender.send(line).is_err() {
+        for _ in io::stdin().lines().map_while(Result::ok) {
+            if sender.send(()).is_err() {
                 return;
             }
         }
     });
-    println!("Open your team link in a browser and press \"Connect the app on this PC\".");
-    println!("Or paste the link here and press Enter:");
-    loop {
-        match lines.recv_timeout(LINK_EVERY) {
-            Ok(text) => match Link::parse(&text) {
-                Ok(link) => {
-                    link.save(path)?;
-                    return Ok(link);
-                }
-                Err(error) => println!("{error}"),
-            },
-            Err(RecvTimeoutError::Timeout) => {
-                if let Some(link) = Link::load(path).filter(|link| Some(link) != before.as_ref()) {
-                    return Ok(link);
-                }
-            }
-            Err(RecvTimeoutError::Disconnected) => return Err("No team link".into()),
-        }
+    enter
+}
+
+fn open_page(link: &str) {
+    let (verb, link) = (wide("open"), wide(link));
+    // SAFETY: both strings end in a zero and outlive the call.
+    unsafe {
+        ShellExecuteW(
+            ptr::null_mut(),
+            verb.as_ptr(),
+            link.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            SW_SHOWNORMAL,
+        );
     }
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+/// The file holds the user ID, a space, and the name.
+fn load_name(path: &Path) -> Option<OwnName> {
+    let text = fs::read_to_string(path).ok()?;
+    let (user_id, name) = text.trim().split_once(' ')?;
+    Some(OwnName {
+        user_id: user_id.parse().ok()?,
+        name: name.into(),
+    })
+}
+
+fn save_name(path: &Path, own: &OwnName) -> io::Result<()> {
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    fs::write(path, format!("{} {}", own.user_id, own.name))
 }

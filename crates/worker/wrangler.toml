@@ -17,6 +17,7 @@ class_name = "Hub"
 tag = "v1"
 new_sqlite_classes = ["Hub"]
 
+# Teams online at once. They all share the daily allowance.
 [vars]
 MAX_TEAMS = "12"
 

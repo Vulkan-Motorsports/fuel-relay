@@ -5,12 +5,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use fuel_relay_client::client::Client;
-use fuel_relay_client::link::Link;
+use fuel_relay_client::relay::Relay;
 use fuel_relay_client::sim::{Frame, Sim};
 use fuel_relay_client::uploader::Uploader;
-use fuel_relay_core::protocol::{CarState, Packet, SUBPROTOCOL, WATCH_PATH, encode_name};
+use fuel_relay_core::protocol::{
+    CarState, Packet, Pick, SUBPROTOCOL, TeamState, WATCH_PATH, encode_name,
+};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::stream::MaybeTlsStream;
+use tungstenite::{Message, WebSocket};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE,
@@ -44,6 +47,11 @@ struct FakeSim {
     base: *mut u8,
     tick: i32,
     session_version: i32,
+    /// The person at this PC, and their team.
+    user: u32,
+    team: u32,
+    lap_seconds: f64,
+    time_left: f64,
 }
 
 impl FakeSim {
@@ -69,6 +77,10 @@ impl FakeSim {
             base,
             tick: 0,
             session_version: 0,
+            user: 1,
+            team: 9,
+            lap_seconds: 90.0,
+            time_left: 880.0,
         };
         let header = [
             (0, 2),
@@ -111,9 +123,10 @@ impl FakeSim {
     fn set_driver(&mut self, sub_session: u32, name: &str, id: u32) {
         let text = format!(
             "---\nWeekendInfo:\n SubSessionID: {sub_session}\n TeamRacing: 1\n\nDriverInfo:\n \
-             DriverCarIdx: 3\n DriverUserID: 1\n DriverCarFuelMaxLtr: 60.0\n \
+             DriverCarIdx: 3\n DriverUserID: {}\n DriverCarFuelMaxLtr: 60.0\n \
              DriverCarMaxFuelPct: 1.0\n Drivers:\n - CarIdx: 3\n   UserName: {name}\n   \
-             UserID: {id}\n   TeamID: 9\n...\n\0"
+             UserID: {id}\n   TeamID: {}\n   TeamName: Team - Black  000\n...\n\0",
+            self.user, self.team
         );
         self.write(SESSION, text.as_bytes());
         self.session_version += 1;
@@ -133,9 +146,10 @@ impl FakeSim {
         self.int(start + 8, lap);
         self.int(start + 12, 2);
         self.write(start + 16, &[u8::from(on_track), 0, 0]);
-        // 90-second laps, no lap limit, and always 880 seconds left.
-        self.write(start + 24, &(f64::from(lap) * 90.0).to_le_bytes());
-        self.write(start + 32, &880f64.to_le_bytes());
+        // No lap limit, and the time left never changes.
+        let session_time = f64::from(lap) * self.lap_seconds;
+        self.write(start + 24, &session_time.to_le_bytes());
+        self.write(start + 32, &self.time_left.to_le_bytes());
         self.int(start + 40, 32_767);
         self.int(start + 44, 4);
         self.int(48 + buffer * 16 + 4, start as i32);
@@ -206,87 +220,238 @@ fn follows_the_sim_as_it_starts_changes_and_stops() {
     assert!(reader.poll(second(15)).is_none());
 }
 
+/// One person's PC: iRacing and the app.
+struct Pc {
+    sim: FakeSim,
+    reader: Sim,
+    client: Client,
+    /// Lap, fuel, and whether they are in the car.
+    now: (i32, f32, bool),
+}
+
+impl Pc {
+    fn start(user: u32, team: u32, sub_session: u32) -> Self {
+        let name = format!("Local\\FuelRelayTest-{sub_session}-{user}");
+        let mut sim = FakeSim::start(&name, sub_session);
+        sim.user = user;
+        sim.team = team;
+        let relay = Relay::parse("http://127.0.0.1:8787").unwrap();
+        Self {
+            sim,
+            reader: Sim::new(&name),
+            client: Client::new(Uploader::start(relay), false, None),
+            now: (0, 0.0, false),
+        }
+    }
+}
+
+fn run(pcs: &mut [&mut Pc], started: Instant, seconds: f32) {
+    let until = Instant::now() + Duration::from_secs_f32(seconds);
+    while Instant::now() < until {
+        for pc in pcs.iter_mut() {
+            let (lap, fuel, on_track) = pc.now;
+            pc.sim.row(lap, fuel, on_track);
+            let now = started.elapsed();
+            pc.client.step(now, pc.reader.poll(now));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+struct Page {
+    socket: WebSocket<MaybeTlsStream<std::net::TcpStream>>,
+    team: Option<TeamState>,
+    car: Option<CarState>,
+}
+
+impl Page {
+    fn open(key: &str) -> Self {
+        let mut request = format!("ws://127.0.0.1:8787{WATCH_PATH}")
+            .into_client_request()
+            .unwrap();
+        let protocols = format!("{SUBPROTOCOL}, {}, {key}", encode_name("Client test"));
+        request
+            .headers_mut()
+            .insert("Sec-WebSocket-Protocol", protocols.parse().unwrap());
+        let (mut socket, _) = tungstenite::connect(request).expect("is `npm run dev` running?");
+        if let MaybeTlsStream::Plain(stream) = socket.get_mut() {
+            stream
+                .set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+        }
+        Self {
+            socket,
+            team: None,
+            car: None,
+        }
+    }
+
+    /// Takes in everything that has arrived.
+    fn refresh(&mut self) {
+        while let Ok(message) = self.socket.read() {
+            let Ok(packet) = serde_json::from_str::<Packet>(message.to_text().unwrap()) else {
+                continue;
+            };
+            self.team = packet.teams.into_iter().next_back().or(self.team.take());
+            self.car = packet.cars.into_iter().next_back().or(self.car.take());
+        }
+    }
+
+    fn car(&mut self) -> CarState {
+        self.refresh();
+        self.car.clone().expect("a car")
+    }
+
+    /// Each driver's name and whether they are in the car, then who is picked.
+    fn team(&mut self) -> (Vec<(String, bool)>, Option<i64>) {
+        self.refresh();
+        let team = self.team.clone().expect("a team");
+        assert_eq!(team.team_name, "Team - Black  000");
+        let drivers = team.drivers.into_iter();
+        (
+            drivers.map(|one| (one.name, one.in_car)).collect(),
+            team.picked,
+        )
+    }
+
+    fn pick(&mut self, team: u32, driver: i64) {
+        let pick = Pick {
+            team: team.to_string(),
+            driver,
+        };
+        let text = serde_json::to_string(&pick).unwrap();
+        self.socket.send(Message::text(text)).unwrap();
+    }
+}
+
 /// Needs `npm run dev`. Takes about a minute, because it includes a real quiet spell.
 #[test]
 #[ignore = "needs a running Worker"]
 fn a_stint_reaches_a_viewer() {
     let started = Instant::now();
-    let sub_session = std::process::id();
-    let car = format!("{sub_session}-9-2");
-    let mut request = format!("ws://127.0.0.1:8787{WATCH_PATH}")
-        .into_client_request()
-        .unwrap();
-    let protocols = format!("{SUBPROTOCOL}, {}, dev-a", encode_name("Client test"));
-    request
-        .headers_mut()
-        .insert("Sec-WebSocket-Protocol", protocols.parse().unwrap());
-    let (mut viewer, _) = tungstenite::connect(request).expect("is `npm run dev` running?");
-    if let MaybeTlsStream::Plain(stream) = viewer.get_mut() {
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-    }
-    let mut next = || -> CarState {
-        loop {
-            let message = viewer.read().expect("a packet");
-            let Ok(text) = message.to_text() else {
-                continue;
-            };
-            let Ok(packet) = serde_json::from_str::<Packet>(text) else {
-                continue;
-            };
-            if let Some(state) = packet.cars.into_iter().find(|state| state.car == car) {
-                return state;
-            }
-        }
+    let id = std::process::id();
+    let mut pc = Pc::start(1, id, id);
+    pc.sim.set_driver(id, "Alice", 1);
+    let mut drive = |seconds: f32, lap: i32, fuel: f32, on_track: bool| {
+        pc.now = (lap, fuel, on_track);
+        run(&mut [&mut pc], started, seconds);
+        pc.client.team().map(|(_, key)| key.to_owned())
     };
 
-    let name = "Local\\FuelRelayTestRelay";
-    let mut sim = FakeSim::start(name, sub_session);
-    let mut reader = Sim::new(name);
-    let link = Link::parse("http://127.0.0.1:8787/#dev-a").unwrap();
-    let mut client = Client::new(Uploader::start(link), false);
-    let mut run = |sim: &mut FakeSim, seconds: f32, lap: i32, fuel: f32, on_track: bool| {
-        let until = Instant::now() + Duration::from_secs_f32(seconds);
-        while Instant::now() < until {
-            sim.row(lap, fuel, on_track);
-            let now = started.elapsed();
-            client.step(now, reader.poll(now));
-            thread::sleep(Duration::from_millis(50));
-        }
-    };
-
-    run(&mut sim, 6.0, 0, 50.0, true);
-    let state = next();
+    let key = drive(6.0, 0, 50.0, true).expect("a key");
+    let mut page = Page::open(&key);
+    let state = page.car();
     assert_eq!((&*state.driver, state.fuel), ("Alice", Some(50.0)));
     assert!(state.connected && !state.live);
 
-    run(&mut sim, 6.0, 1, 48.0, true);
-    assert_eq!(next().laps_left, None);
+    drive(6.0, 1, 48.0, true);
+    assert_eq!(page.car().laps_left, None);
     // Longer than the 30 seconds between pings, so this also checks that they are answered.
-    run(&mut sim, 33.0, 2, 46.0, true);
-    let state = next();
+    drive(33.0, 2, 46.0, true);
+    let state = page.car();
     assert_eq!((state.lap, state.laps_left), (2, Some(23.0)));
     assert_eq!(
         (state.laps_to_go, state.fuel_to_add),
         (Some(10.0), Some(0.0))
     );
 
-    run(&mut sim, 6.0, 2, 8.0, true);
-    let state = next();
+    drive(6.0, 2, 8.0, true);
+    let state = page.car();
     assert!(state.live && state.connected);
     assert_eq!(state.laps_left, Some(4.0));
 
     // The last message still waits its turn, 5 seconds after the one before.
-    run(&mut sim, 8.0, 2, 80.0, false);
-    // Live updates may come first.
-    let last = loop {
-        let state = next();
-        if !state.connected {
-            break state;
-        }
-    };
-    assert_eq!((last.fuel, last.live), (Some(8.0), false));
+    drive(8.0, 2, 80.0, false);
+    let last = page.car();
+    assert!(!last.connected && !last.live);
+    assert_eq!(last.fuel, Some(8.0));
     // Ten laps and a spare at 2.0 a lap, minus the 8.0 in the tank. Kept for the next driver.
     assert_eq!((last.fuel_to_add, last.stops), (Some(14.0), Some(1)));
+}
+
+/// Two PCs in one team, with values like those recorded in a real 24-hour race: a teammate's PC
+/// shows 0 laps, no fuel, and only the current driver's name.
+#[test]
+#[ignore = "needs a running Worker"]
+fn a_driver_swap_follows_the_pick() {
+    let started = Instant::now();
+    let team = std::process::id() + 1_000_000;
+    let mut alice = Pc::start(1, team, team);
+    let mut bob = Pc::start(2, team, team);
+    for pc in [&mut alice, &mut bob] {
+        pc.sim.lap_seconds = 490.0;
+        pc.sim.time_left = 39_311.5;
+        pc.sim.set_driver(team, "Alice", 1);
+    }
+
+    // Alice drives. Nobody has picked yet, so the page shows whoever is in the car.
+    alice.now = (84, 30.0, true);
+    run(&mut [&mut alice, &mut bob], started, 6.0);
+    let (_, key) = alice.client.team().expect("online");
+    assert_eq!(bob.client.team().map(|(_, key)| key), Some(key));
+    let mut page = Page::open(key);
+    let drivers =
+        |bob: &str, who: [bool; 2]| vec![("Alice".to_owned(), who[0]), (bob.to_owned(), who[1])];
+    assert_eq!(page.team(), (drivers("Driver 2", [true, false]), Some(1)));
+    alice.now = (85, 23.0, true);
+    run(&mut [&mut alice, &mut bob], started, 6.0);
+    alice.now = (86, 16.0, true);
+    run(&mut [&mut alice, &mut bob], started, 6.0);
+    let car = page.car();
+    assert_eq!((&*car.driver, car.last_lap), ("Alice", Some(7.0)));
+
+    // The swap. Bob's PC fills in his lap and fuel a moment after he gets in.
+    alice.now = (0, 0.0, false);
+    bob.now = (0, 0.0, true);
+    run(&mut [&mut alice, &mut bob], started, 1.0);
+    for pc in [&mut alice, &mut bob] {
+        pc.sim.set_driver(team, "Bob", 2);
+    }
+    bob.now = (86, 100.0, true);
+    run(&mut [&mut alice, &mut bob], started, 7.0);
+    assert_eq!(page.team(), (drivers("Bob", [false, true]), Some(1)));
+    // Alice is still the picked driver, so Bob's fuel isn't sent.
+    let car = page.car();
+    assert_eq!(
+        (&*car.driver, car.connected, car.fuel),
+        ("Alice", false, Some(16.0))
+    );
+
+    // Someone picks Bob. His fuel appears, worked out with the laps Alice drove.
+    page.pick(team, 2);
+    run(&mut [&mut alice, &mut bob], started, 2.0);
+    let car = page.car();
+    assert_eq!(
+        (&*car.driver, car.connected, car.fuel),
+        ("Bob", true, Some(100.0))
+    );
+    assert_eq!(car.laps_left, Some(100.0 / 7.0));
+    // 80.2 laps of 490 seconds, so 81 to the line.
+    assert_eq!(car.laps_to_go.map(f32::round), Some(81.0));
+    // His first lap started part-way, so it doesn't count. The next one does.
+    bob.now = (87, 97.0, true);
+    run(&mut [&mut alice, &mut bob], started, 6.0);
+    assert_eq!(page.car().last_lap, Some(7.0));
+    bob.now = (88, 89.0, true);
+    run(&mut [&mut alice, &mut bob], started, 6.0);
+    let car = page.car();
+    assert_eq!((car.lap, car.last_lap), (88, Some(8.0)));
+
+    // Picking someone who isn't driving stops the fuel.
+    page.pick(team, 1);
+    run(&mut [&mut alice, &mut bob], started, 2.0);
+    assert!(!page.car().connected);
+    assert_eq!(page.team().1, Some(1));
+
+    // The team is online until the last PC leaves.
+    bob.sim.stop();
+    let now = started.elapsed();
+    bob.client.step(now, bob.reader.poll(now));
+    run(&mut [&mut alice], started, 1.0);
+    assert_eq!(page.team(), (vec![("Alice".into(), false)], Some(1)));
+    alice.sim.stop();
+    let now = started.elapsed();
+    alice.client.step(now, alice.reader.poll(now));
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(page.team(), (vec![], None));
 }

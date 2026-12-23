@@ -1,7 +1,7 @@
 //! Decides when a client may send a message to the relay.
 //!
 //! Every message counts against a daily limit shared by all teams. A client is silent unless
-//! its own user is driving the team car. Then it sends once per lap, and only switches to
+//! its own user is driving the team car and is the driver picked on the page. Then it sends once per lap, and only switches to
 //! live updates when the tank is nearly empty. A slow or parked car sends every five minutes.
 
 use std::time::Duration;
@@ -93,6 +93,8 @@ impl PublishGate {
 
         let reason = match (&mut self.driving, may_publish) {
             (None, false) => None,
+            // The level reads 0 for a moment while a driver gets in.
+            (None, true) if sample.fuel <= 0.0 => None,
             (None, true) => passed(MIN_GAP).then(|| {
                 self.driving = Some(Driving {
                     live: false,
@@ -206,6 +208,15 @@ mod tests {
                 []
             );
         }
+    }
+
+    #[test]
+    fn nothing_is_sent_until_the_fuel_level_is_known() {
+        let sent = run(&mut PublishGate::default(), 0..20, |t| {
+            let fuel = if t < 3 { 0.0 } else { 50.0 };
+            (Sample { fuel, ..RACING }, PLENTY)
+        });
+        assert_eq!(sent, [(3, Reason::StartedDriving)]);
     }
 
     #[test]

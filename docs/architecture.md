@@ -19,15 +19,18 @@ Viewing is always in the browser.
 
 ## Decisions
 
-### 1. Only the driver in the car publishes
+### 1. Only the picked driver publishes
 
-A client that isn't driving has no live fuel data (confirmed by the team), so its local
-`FuelLevel` is never used or sent.
+A client that isn't driving has no fuel data: in a dump from a teammate's PC during a 24-hour race,
+`FuelLevel` and `LapCompleted` were both 0. So fuel can only come from the PC of whoever is in the car.
 
-- **Driving** (`IsOnTrack` true, `IsReplayPlaying` false, `TeamRacing` set): publish.
-- **Not driving:** send nothing. The team's live fuel is on the web page.
-
-`IsOnTrack` is true only for the user who is in the car, so extra open clients send nothing. Requiring a team session stops teammates practising alone from using the allowance.
+- Every teammate's client goes online when they are in a team session (`TeamRacing`), then stays silent.
+- Anyone on the team's page picks the current driver. The hub tells that client to send and the
+  previous one to stop. A pick costs one message; messages from the hub are free.
+- The picked client sends only while its user is in the car (`IsOnTrack` true, `IsReplayPlaying`
+  false). Any other client reports only getting in or out, so the page can say who is in the car.
+- Until the first pick, the first driver in the car is picked. After that only people change it, so at a
+  driver swap the page asks for a pick.
 
 | While driving | Sends |
 |---|---|
@@ -44,8 +47,7 @@ A client that isn't driving has no live fuel data (confirmed by the team), so it
 
 The rules are in `crates/core/src/publish.rs`.
 
-At a driver swap the roles switch and the next client takes over. The lap history stays in the
-Durable Object. If the publisher drops out, everyone sees the age of the last update instead
+Lap history stays in the Durable Object, so the next driver continues it. If the publisher drops out, everyone sees the age of the last update instead
 of an old number that looks live.
 
 ### 2. Our own small shared-memory reader
@@ -132,7 +134,7 @@ Sending to viewers is free, but every connection and every message from a viewer
   costing a request each. While disconnected it receives nothing and costs nothing.
 - On return it reconnects, which costs one request, and gets the latest state at once.
 - While paused, the page dims and shows the age of its data, so old numbers never look live.
-- Viewers never send messages. The hub disconnects one that does.
+- Viewers send only picks.
 
 **One packet, chosen teams.** A viewer picks teams from those it has a link for. On connecting it
 gets one packet covering all of them, then only the cars that change. Teams it has no link for are
@@ -144,29 +146,28 @@ the same name takes over that person's slot. The old page then waits for a click
 fighting for it. Names are typed by the viewer, not verified. Drivers don't use slots; their name
 comes from iRacing and is shown beside the team name on the car.
 
-### 6. Access and spam
+### 6. Teams, access and spam
 
-- One long random key per team, which people only see as a team link. Everyone in the team is a
-  driver, so the same link watches on the page and connects the app. iRacing decides who sends:
-  only the app of the person in the car has live data, so only that one sends.
-- Trade-off: anyone with the link can also send fuel for the team, or replace its link.
-- Anyone can create a team on the page and sees its link once. The hub stores only a hash, in
-  SQLite, so a new team needs no redeploy. The link can be replaced if it leaks.
-- The page hands its link to the app through a `fuel-relay:` address, which the app registers for
-  the current Windows user each time it starts. Any website could open such an address, so the app
-  asks before it changes team.
-- Trade-off: the hub checks the keys, so a wrong one costs a hub request. The limit per address
-  bounds that, and the page stops retrying when its link is unknown.
-- The team link carries its key after the `#`, so it isn't sent in the page request. The
-  page sends it in the `Sec-WebSocket-Protocol` header, the only one a browser can set.
+- Teams register themselves. A client joins with iRacing's `TeamID`, `TeamName` and `UserID`. The team is
+  online until its last client leaves, which also clears the pick.
+- The hub gives each team one long random key and hands it to every client that joins. The client shows
+  it as a link and opens it with Enter. The link stays the same for 30 days after its last use, so a
+  dropout doesn't break open pages.
+- While a teammate drives, iRacing shows only the driver's name and gives this user as an ID. The client
+  remembers its user's name from when they last drove, and shows `Driver <ID>` until then.
+- Trade-off: team IDs aren't secret, so a modified client could pose as a teammate and get the link.
+  iRacing offers nothing that proves membership. Requiring a shared password would close this.
+- Anyone with the link can watch and pick.
+- The page sends its key in the `Sec-WebSocket-Protocol` header, the only one a browser can set. In the
+  link it comes after the `#`, so it isn't in the page request.
 
 | Abuse | What stops it |
 |---|---|
 | Connecting over and over | 10 attempts per address per minute, refused before the hub |
-| Creating teams | 3 per address per day, 12 in total (`MAX_TEAMS`). When someone creates a team, teams unused for 30 days are removed |
+| Too many teams | 12 online at once (`MAX_TEAMS`) |
 | Too many viewers | 8 slots per team |
-| Too many drivers' clients | 8 per team |
-| A client sending too fast, invalid data, or any message from a viewer | Disconnected, and the address is refused for 10 minutes |
+| Too many drivers' clients | 16 per team, iRacing's own limit |
+| Sending or picking too fast, or invalid data | Disconnected, and the address is refused for 10 minutes |
 | The page itself reconnecting too often | At least 10 seconds between connections, with growing delays after failures |
 
 Cloudflare's rate limiter is approximate and counts separately in each of its locations. Requests it
@@ -218,11 +219,10 @@ The client uses the Windows TLS stack (`native-tls`), which avoids a C toolchain
 
 **Client behaviour:**
 
-- Looks for a new team link every 2 seconds, so joining from the page switches an open app.
 - Reads iRacing 10 times a second. After 10 seconds without new values it treats the sim as closed.
-- Connects only when there is something to send, and disconnects when the driver leaves the car.
+- Connects while in a team session. Idle time costs nothing, because Cloudflare answers pings for free.
 - Waits for each answer, then at least 5 seconds. After a failure it waits 10 to 60 seconds, or 2
-  minutes if the relay refused it, then sends the newest values and every unconfirmed lap.
+  minutes if the relay refused it, then joins again and sends the newest values and every unconfirmed lap.
 - Only one copy runs per PC.
 
 ## Milestones
@@ -244,7 +244,8 @@ Cloudflare account.
 
 ## To confirm in a live session
 
-- That `IsOnTrack` switches cleanly between the two clients at a driver swap.
+- That `IsOnTrack` switches cleanly between the two clients at a driver swap. Tests cover this with a
+  simulated sim, using values from the race dump.
 - Whether `DriverCarFuelMaxLtr` already includes the session's fuel limit.
 - That `SessionTimeRemain` counts down to the end of the race while `SessionState` is racing.
 - That `LapCompleted` goes up once per lap, and carries on counting after a driver swap.

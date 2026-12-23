@@ -99,7 +99,9 @@ impl FuelTracker {
         let used = lap.start_fuel - sample.fuel;
         let time = (sample.session_time - lap.start_time) as f32;
         let usable = lap.clean && sample.lap_completed == lap.lap_completed + 1 && used > 0.0;
-        *lap = LapInProgress::new(sample, !sample.on_pit_road);
+        // The count jumps from 0 when a driver takes over the car. That isn't a finish line.
+        let crossed_line = sample.lap_completed == lap.lap_completed + 1;
+        *lap = LapInProgress::new(sample, crossed_line && !sample.on_pit_road);
         usable.then(|| {
             self.burn.push(used);
             self.lap_time.push(time);
@@ -192,6 +194,15 @@ mod tests {
         assert_close(tracker.burn().short(), 2.5);
         assert_close(tracker.laps_left(25.0), 10.0);
         assert_close(tracker.lap_time(), 90.0);
+    }
+
+    #[test]
+    fn taking_over_the_car_mid_race_counts_no_false_lap() {
+        // iRacing shows 0 laps and no fuel until the new driver is in.
+        let stint = [at(0, 0.0), at(0, 80.0), at(84, 80.0), at(85, 77.0)];
+        assert_eq!(track(&stint).burn().short(), None);
+        let tracker = track(&[&stint[..], &[at(86, 70.0)]].concat());
+        assert_close(tracker.burn().short(), 7.0);
     }
 
     #[test]

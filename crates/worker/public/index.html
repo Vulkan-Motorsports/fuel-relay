@@ -14,36 +14,12 @@
   <p id="status" role="status"></p>
   <button type="button" id="resume" hidden>Resume here</button>
 </header>
-<section id="new-link" aria-labelledby="link-title" hidden>
-  <h2 id="link-title" tabindex="-1"></h2>
-  <p>Copy this now and send it to your team. It won't be shown again.</p>
-  <div class="link"><label>Team link <input id="link" readonly></label> <button type="button" id="copy">Copy</button></div>
-  <p class="detail">Everyone uses the same link, to watch here and to connect their app.</p>
-  <button type="button" id="link-done">I've saved it</button>
-</section>
 <main id="teams"></main>
-<div id="app" hidden>
-  <button type="button" id="connect-app">Connect the app on this PC</button>
-  <p class="detail">Start fuel-relay.exe once first. Then it sends your fuel by itself whenever you're in the car.</p>
-</div>
 <form id="settings">
   <label>Your name <input id="name" autocomplete="nickname" maxlength="24" required></label>
-  <label>Team link <input id="key" placeholder="From your team" autocomplete="off" spellcheck="false" pattern="(.*#)?\s*[A-Za-z0-9\-]+\s*"></label>
+  <label>Team link <input id="key" placeholder="From the app" autocomplete="off" spellcheck="false" pattern="(.*#)?\s*[A-Za-z0-9\-]+\s*"></label>
   <button>Save</button>
   <button type="button" id="forget">Remove all teams</button>
 </form>
-<form id="create">
-  <label>New team <input id="team-name" placeholder="Team name" autocomplete="off" maxlength="32" required></label>
-  <button>Create team</button>
-</form>
-<details>
-  <summary>Replace a team's link</summary>
-  <p class="detail">Use this if the link leaked. The old one stops working, and everyone has to open the new one.</p>
-  <form id="replace">
-    <label>Current team link <input id="old-link" autocomplete="off" spellcheck="false" pattern="(.*#)?\s*[A-Za-z0-9\-]+\s*" required></label>
-    <button>Replace link</button>
-  </form>
-</details>
-<p id="problem" role="alert"></p>
 </body>
 </html>

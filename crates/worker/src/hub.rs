@@ -5,13 +5,13 @@
 //! live state is in the publisher's socket attachment, which costs no row writes.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 
-use fuel_relay_core::access::{hash_key, hex};
 use fuel_relay_core::budget::Budget;
 use fuel_relay_core::fuel::{LONG_WINDOW, RollingAverage};
 use fuel_relay_core::protocol::{
-    Ack, CLOSE_FULL, CLOSE_REPLACED, CLOSE_UNKNOWN, CarState, MAX_MESSAGE_BYTES, Packet,
-    SUBPROTOCOL, TEAM_SLOTS, TeamKey, Update, Watchers,
+    Ack, CLOSE_FULL, CLOSE_REPLACED, CLOSE_UNKNOWN, CarState, Driver, FromClient, Join,
+    MAX_MESSAGE_BYTES, Packet, Pick, SUBPROTOCOL, TEAM_SLOTS, TeamState, ToClient, Update, hex,
 };
 use fuel_relay_core::publish::{MIN_GAP, Reason};
 use fuel_relay_core::race;
@@ -28,15 +28,15 @@ const VIEWER: &str = "viewer";
 const DAY_MS: u64 = 86_400_000;
 /// Cars and laps older than this are deleted.
 const KEEP_MS: u64 = 3 * DAY_MS;
-/// Teams nobody has connected to for this long make way for new ones.
+/// A team's link stops working when nobody has used it for this long.
 const KEEP_TEAM_MS: u64 = 30 * DAY_MS;
-/// Teams one address can create in a day.
-const MAX_CREATED: u64 = 3;
 /// Network delay can bunch messages up, so allow a few early ones before disconnecting.
 const EARLY_TOLERANCE_MS: u64 = 1_000;
 const MAX_EARLY: u32 = 5;
-/// Drivers' clients each team can have connected at once.
-const MAX_PUBLISHERS: usize = 8;
+/// Drivers' clients each team can have connected at once. iRacing allows 16 drivers in a team.
+const MAX_PUBLISHERS: usize = 16;
+/// Quicker than this between a viewer's messages isn't someone clicking.
+const VIEWER_GAP_MS: u64 = 1_000;
 /// How long an address is refused after misbehaving.
 const BLOCK_MS: u64 = 10 * 60_000;
 
@@ -46,7 +46,7 @@ pub struct TeamRef {
     name: String,
 }
 
-/// What the Worker tells the hub about a request. Keys are already hashed.
+/// What the Worker tells the hub about a connection.
 #[derive(Serialize, Deserialize)]
 pub struct Visitor {
     pub ip: String,
@@ -55,10 +55,8 @@ pub struct Visitor {
 
 #[derive(Serialize, Deserialize)]
 pub enum Ask {
-    Publish { keys: Vec<String> },
+    Join(Join),
     Watch { name: String, keys: Vec<String> },
-    Create { name: String },
-    ReplaceKey { key: String },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -66,6 +64,8 @@ struct Viewer {
     ip: String,
     name: String,
     teams: Vec<TeamRef>,
+    last_message: u64,
+    early: u32,
 }
 
 impl Viewer {
@@ -78,6 +78,8 @@ impl Viewer {
 struct Publisher {
     ip: String,
     team: TeamRef,
+    driver: Driver,
+    picked: bool,
     state: Option<CarState>,
     /// Messages counted in memory but not yet in SQLite.
     unsaved: u32,
@@ -96,8 +98,9 @@ struct BlockedRow {
 }
 
 #[derive(Deserialize)]
-struct CountRow {
-    count: u64,
+struct TeamRow {
+    key: String,
+    picked: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -110,7 +113,7 @@ pub struct Hub {
     state: State,
     sql: SqlStorage,
     budget: RefCell<Budget>,
-    max_teams: u64,
+    max_teams: usize,
 }
 
 impl DurableObject for Hub {
@@ -124,24 +127,12 @@ impl DurableObject for Hub {
                 saved_at INTEGER NOT NULL, PRIMARY KEY (team, car, lap)) WITHOUT ROWID",
             "CREATE TABLE IF NOT EXISTS blocked (ip TEXT PRIMARY KEY, until INTEGER NOT NULL)
                 WITHOUT ROWID",
-            "CREATE TABLE IF NOT EXISTS team_keys (id TEXT PRIMARY KEY, name TEXT NOT NULL,
-                key_hash TEXT NOT NULL, last_used INTEGER NOT NULL) WITHOUT ROWID",
-            "CREATE TABLE IF NOT EXISTS created (ip TEXT NOT NULL, at INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS race_teams (id TEXT PRIMARY KEY, name TEXT NOT NULL,
+                key TEXT NOT NULL, picked INTEGER, last_used INTEGER NOT NULL) WITHOUT ROWID",
         ] {
             sql.exec(table, None).expect("create table");
         }
 
-        // Only `.dev.vars` sets this, so local tests have teams with known keys.
-        if let Ok(ids) = env.var("DEV_TEAMS") {
-            for id in ids.to_string().split(',') {
-                sql.exec(
-                    "INSERT INTO team_keys (id, name, key_hash, last_used) VALUES (?, ?, ?, ?)
-                     ON CONFLICT DO NOTHING",
-                    vec![id.into(), id.into(), hash_key(id).into(), integer(now_ms())],
-                )
-                .expect("add test team");
-            }
-        }
         let max_teams = env
             .var("MAX_TEAMS")
             .ok()
@@ -187,36 +178,13 @@ impl DurableObject for Hub {
 
         let WebSocketPair { client, server } = WebSocketPair::new()?;
         match ask {
-            Ask::Create { name } => return self.create_team(&ip, &name, now),
-            Ask::ReplaceKey { key } => return self.replace_key(&key, now),
-            Ask::Publish { keys } => {
-                let Some(team) = self.find_teams(&keys, now)?.pop() else {
-                    return Response::error("Unknown key", 401);
-                };
-                let connected = self
-                    .publishers()?
-                    .iter()
-                    .filter(|publisher| publisher.team.id == team.id)
-                    .count();
-                if connected >= MAX_PUBLISHERS {
-                    return Response::error("Too many drivers connected", 429);
+            Ask::Join(join) => {
+                if let Some(refusal) = self.join(&server, ip, join, now)? {
+                    return Response::error(refusal, 429);
                 }
-                self.delete_old(now)?;
-                self.state.accept_websocket_with_tags(&server, &[PUBLISHER]);
-                write_attachment(
-                    &server,
-                    &Publisher {
-                        ip,
-                        team,
-                        state: None,
-                        unsaved: 0,
-                        last_message: 0,
-                        early: 0,
-                    },
-                )?;
             }
             Ask::Watch { name, keys } => {
-                let teams = self.find_teams(&keys, now)?;
+                let teams = self.find_teams(&keys)?;
                 if teams.is_empty() {
                     // A page can't read an HTTP error here, but it can read a close code.
                     self.state.accept_websocket_with_tags(&server, &[VIEWER]);
@@ -260,101 +228,153 @@ impl DurableObject for Hub {
 }
 
 impl Hub {
-    fn create_team(&self, ip: &str, name: &str, now: u64) -> Result<Response> {
-        self.sql.exec(
-            "DELETE FROM created WHERE at < ?",
-            vec![integer(now.saturating_sub(DAY_MS))],
-        )?;
-        self.sql.exec(
-            "DELETE FROM team_keys WHERE last_used < ?",
-            vec![integer(now.saturating_sub(KEEP_TEAM_MS))],
-        )?;
-        let created = self.count(
-            "SELECT count(*) AS count FROM created WHERE ip = ?",
-            vec![ip.into()],
-        )?;
-        if created >= MAX_CREATED {
-            return Response::error("You've made enough teams today, try again tomorrow", 429);
+    /// Puts a driver's client online, and its team with it. Returns why not, if refused.
+    fn join(
+        &self,
+        ws: &WebSocket,
+        ip: String,
+        join: Join,
+        now: u64,
+    ) -> Result<Option<&'static str>> {
+        let team = TeamRef {
+            id: join.team(),
+            name: join.team_name,
+        };
+        // The same driver again means their old connection is dead.
+        for old in self.state.get_websockets_with_tag(PUBLISHER) {
+            let same = read_attachment::<Publisher>(&old)?.is_some_and(|publisher| {
+                publisher.team.id == team.id && publisher.driver.id == join.driver.id
+            });
+            if same {
+                self.park(&old, now)?;
+                write_attachment(&old, &())?;
+                old.close(Some(CLOSE_REPLACED), Some("connected somewhere else"))?;
+            }
         }
-        if self.count("SELECT count(*) AS count FROM team_keys", vec![])? >= self.max_teams {
-            return Response::error("All team places are taken", 409);
+        let online = self.publishers()?;
+        let teams: HashSet<&str> = online.iter().map(|one| one.team.id.as_str()).collect();
+        if !teams.contains(team.id.as_str()) && teams.len() >= self.max_teams {
+            return Ok(Some("Too many teams online"));
+        }
+        if online.iter().filter(|one| one.team.id == team.id).count() >= MAX_PUBLISHERS {
+            return Ok(Some("Too many drivers connected"));
         }
 
-        let team_key = new_key(name)?;
+        self.delete_old(now)?;
         self.sql.exec(
-            "INSERT INTO team_keys (id, name, key_hash, last_used) VALUES (?, ?, ?, ?)",
+            "INSERT INTO race_teams (id, name, key, last_used) VALUES (?, ?, ?, ?)
+             ON CONFLICT DO UPDATE SET name = excluded.name, last_used = excluded.last_used",
             vec![
-                random_hex::<8>()?.into(),
-                name.into(),
-                hash_key(&team_key.key).into(),
+                team.id.as_str().into(),
+                team.name.as_str().into(),
+                new_key()?.into(),
                 integer(now),
             ],
         )?;
-        self.sql.exec(
-            "INSERT INTO created (ip, at) VALUES (?, ?)",
-            vec![ip.into(), integer(now)],
+        let row = self.team_row(&team.id)?;
+        self.state.accept_websocket_with_tags(ws, &[PUBLISHER]);
+        let picked = row.picked == Some(join.driver.id);
+        write_attachment(
+            ws,
+            &Publisher {
+                ip,
+                team: team.clone(),
+                driver: join.driver,
+                picked,
+                state: None,
+                unsaved: 0,
+                last_message: 0,
+                early: 0,
+            },
         )?;
-        Response::from_json(&team_key)
+        ws.send(&ToClient::Joined { key: row.key })?;
+        ws.send(&ToClient::Picked(picked))?;
+        self.pick_first(&team, now)?;
+        self.broadcast_team(&team, now)?;
+        Ok(None)
     }
 
-    /// Gives a team a new key and disconnects everyone using the old one.
-    fn replace_key(&self, key: &str, now: u64) -> Result<Response> {
-        let Some(team) = self.find_teams(&[key.into()], now)?.pop() else {
-            return Response::error("That isn't a working team link", 401);
-        };
-        let team_key = new_key(&team.name)?;
-        self.sql.exec(
-            "UPDATE team_keys SET key_hash = ? WHERE id = ?",
-            vec![hash_key(&team_key.key).into(), team.id.as_str().into()],
-        )?;
-        for ws in self.state.get_websockets() {
-            let uses_team = match read_attachment::<Publisher>(&ws)? {
-                Some(publisher) => publisher.team.id == team.id,
-                None => {
-                    read_attachment::<Viewer>(&ws)?.is_some_and(|viewer| viewer.watches(&team.id))
-                }
-            };
-            if uses_team {
-                self.leave(&ws)?;
-                write_attachment(&ws, &())?;
-                ws.close(Some(1000), Some("link replaced"))?;
-            }
+    /// Until someone picks a driver, shows whoever is in the car.
+    fn pick_first(&self, team: &TeamRef, now: u64) -> Result<()> {
+        if self.team_row(&team.id)?.picked.is_some() {
+            return Ok(());
         }
-        Response::from_json(&team_key)
+        let drivers = self.drivers(&team.id)?;
+        match drivers.iter().find(|driver| driver.in_car) {
+            Some(driver) => self.pick(&team.id, driver.id, now),
+            None => Ok(()),
+        }
     }
 
-    /// The teams these hashed keys open.
-    fn find_teams(&self, keys: &[String], now: u64) -> Result<Vec<TeamRef>> {
+    /// Makes this driver's client the only one in the team that sends updates.
+    fn pick(&self, team: &str, driver: i64, now: u64) -> Result<()> {
+        self.sql.exec(
+            "UPDATE race_teams SET picked = ? WHERE id = ?",
+            vec![SqlStorageValue::Integer(driver), team.into()],
+        )?;
+        for ws in self.state.get_websockets_with_tag(PUBLISHER) {
+            let Some(mut publisher) = read_attachment::<Publisher>(&ws)? else {
+                continue;
+            };
+            let picked = publisher.driver.id == driver;
+            if publisher.team.id != team || publisher.picked == picked {
+                continue;
+            }
+            if !picked {
+                self.park(&ws, now)?;
+                publisher.state = None;
+                publisher.unsaved = 0;
+            }
+            publisher.picked = picked;
+            write_attachment(&ws, &publisher)?;
+            // A client that just vanished must not stop the pick.
+            let _ = ws.send(&ToClient::Picked(picked));
+        }
+        Ok(())
+    }
+
+    fn team_row(&self, team: &str) -> Result<TeamRow> {
+        let rows: Vec<TeamRow> = self
+            .sql
+            .exec(
+                "SELECT key, picked FROM race_teams WHERE id = ?",
+                vec![team.into()],
+            )?
+            .to_array()?;
+        rows.into_iter()
+            .next()
+            .ok_or_else(|| worker::Error::RustError(format!("no team {team}")))
+    }
+
+    fn drivers(&self, team: &str) -> Result<Vec<Driver>> {
+        let mut drivers: Vec<Driver> = self
+            .publishers()?
+            .into_iter()
+            .filter(|publisher| publisher.team.id == team)
+            .map(|publisher| publisher.driver)
+            .collect();
+        drivers.sort_by_key(|driver| driver.name.to_lowercase());
+        Ok(drivers)
+    }
+
+    /// The teams these keys open.
+    fn find_teams(&self, keys: &[String]) -> Result<Vec<TeamRef>> {
         let mut found: Vec<TeamRef> = Vec::new();
         for key in keys {
             let teams: Vec<TeamRef> = self
                 .sql
                 .exec(
-                    "SELECT id, name FROM team_keys WHERE key_hash = ?",
+                    "SELECT id, name FROM race_teams WHERE key = ?",
                     vec![key.as_str().into()],
                 )?
                 .to_array()?;
             for team in teams {
-                // Once a day is enough, because writes are limited too.
-                self.sql.exec(
-                    "UPDATE team_keys SET last_used = ? WHERE id = ? AND last_used < ?",
-                    vec![
-                        integer(now),
-                        team.id.as_str().into(),
-                        integer(now.saturating_sub(DAY_MS)),
-                    ],
-                )?;
                 if found.iter().all(|other| other.id != team.id) {
                     found.push(team);
                 }
             }
         }
         Ok(found)
-    }
-
-    fn count(&self, query: &str, values: Vec<SqlStorageValue>) -> Result<u64> {
-        let rows: Vec<CountRow> = self.sql.exec(query, values)?.to_array()?;
-        Ok(rows.first().map_or(0, |row| row.count))
     }
 
     /// Gives a viewer a slot in each team that has one free.
@@ -381,7 +401,7 @@ impl Hub {
         let mut open = Vec::new();
         let mut full = Vec::new();
         for team in teams {
-            if self.watchers(&team)?.names.len() < TEAM_SLOTS {
+            if self.watching(&team.id)?.len() < TEAM_SLOTS {
                 open.push(team);
             } else {
                 full.push(team.name);
@@ -395,6 +415,8 @@ impl Hub {
             ip,
             name,
             teams: open,
+            last_message: 0,
+            early: 0,
         };
         write_attachment(ws, &viewer)?;
 
@@ -403,31 +425,30 @@ impl Hub {
         ws.send(&Packet {
             now,
             cars,
-            watchers: vec![],
+            teams: vec![],
             full,
         })?;
         for team in &viewer.teams {
-            self.broadcast_watchers(team, now)?;
+            self.broadcast_team(team, now)?;
         }
         Ok(())
     }
 
     fn receive(&self, ws: &WebSocket, message: &WebSocketIncomingMessage) -> Result<()> {
         let now = now_ms();
-        let update = match message {
-            WebSocketIncomingMessage::String(text) if text.len() <= MAX_MESSAGE_BYTES => {
-                serde_json::from_str::<Update>(text)
-                    .ok()
-                    .filter(Update::is_valid)
-            }
-            _ => None,
+        let text = match message {
+            WebSocketIncomingMessage::String(text) if text.len() <= MAX_MESSAGE_BYTES => text,
+            _ => return self.reject(ws, now),
         };
-        // Viewers have nothing to say, and every message costs a request.
-        let (Some(mut publisher), Some(update)) = (read_attachment::<Publisher>(ws)?, update)
+        if let Some(viewer) = read_attachment::<Viewer>(ws)? {
+            return self.receive_pick(ws, viewer, text, now);
+        }
+        let message = serde_json::from_str::<FromClient>(text)
+            .ok()
+            .filter(FromClient::is_valid);
+        let (Some(mut publisher), Some(message)) = (read_attachment::<Publisher>(ws)?, message)
         else {
-            self.budget.borrow_mut().connection(now / 1000);
-            self.save_used(now, 1)?;
-            return self.disconnect(ws, "invalid message");
+            return self.reject(ws, now);
         };
 
         let min_gap = MIN_GAP.as_millis() as u64 - EARLY_TOLERANCE_MS;
@@ -435,7 +456,74 @@ impl Hub {
             publisher.early += 1;
         }
         publisher.last_message = now;
+        let too_often = publisher.early > MAX_EARLY;
+        match message {
+            FromClient::Update(update) => self.receive_update(ws, publisher, update, now)?,
+            FromClient::InCar { in_car, name } => {
+                self.budget.borrow_mut().connection(now / 1000);
+                self.save_used(now, 1)?;
+                publisher.driver.in_car = in_car;
+                publisher.driver.name = name;
+                write_attachment(ws, &publisher)?;
+                ws.send(&ToClient::Ack(Ack {
+                    interval: None,
+                    saved_laps: vec![],
+                }))?;
+                self.pick_first(&publisher.team, now)?;
+                self.broadcast_team(&publisher.team, now)?;
+            }
+        }
+        if too_often {
+            return self.disconnect(ws, "sending too often");
+        }
+        Ok(())
+    }
 
+    /// Counts a message we can't use, then ends the connection.
+    fn reject(&self, ws: &WebSocket, now: u64) -> Result<()> {
+        self.budget.borrow_mut().connection(now / 1000);
+        self.save_used(now, 1)?;
+        self.disconnect(ws, "invalid message")
+    }
+
+    fn receive_pick(&self, ws: &WebSocket, mut viewer: Viewer, text: &str, now: u64) -> Result<()> {
+        let pick = serde_json::from_str::<Pick>(text)
+            .ok()
+            .filter(|pick| viewer.watches(&pick.team));
+        let Some(pick) = pick else {
+            return self.reject(ws, now);
+        };
+        self.budget.borrow_mut().connection(now / 1000);
+        self.save_used(now, 1)?;
+        if now.saturating_sub(viewer.last_message) < VIEWER_GAP_MS {
+            viewer.early += 1;
+        }
+        viewer.last_message = now;
+        write_attachment(ws, &viewer)?;
+        if viewer.early > MAX_EARLY {
+            return self.disconnect(ws, "sending too often");
+        }
+        // They may have picked someone whose app disconnected a moment ago.
+        if self
+            .drivers(&pick.team)?
+            .iter()
+            .any(|one| one.id == pick.driver)
+        {
+            self.pick(&pick.team, pick.driver, now)?;
+        }
+        match viewer.teams.iter().find(|team| team.id == pick.team) {
+            Some(team) => self.broadcast_team(team, now),
+            None => Ok(()),
+        }
+    }
+
+    fn receive_update(
+        &self,
+        ws: &WebSocket,
+        mut publisher: Publisher,
+        update: Update,
+        now: u64,
+    ) -> Result<()> {
         let car_key = format!("{}/{}", publisher.team.id, update.car);
         let interval = self
             .budget
@@ -444,8 +532,20 @@ impl Hub {
         publisher.unsaved += 1;
 
         self.save_laps(&publisher.team.id, &update, now)?;
-        let previous = self.find_car(&publisher.team.id, &update.car)?;
-        let changed = self.next_state(&publisher.team, &update, previous, now)?;
+        // Someone else may have been picked while this was on its way.
+        let changed = if publisher.picked {
+            let previous = self.find_car(&publisher.team.id, &update.car)?;
+            Some(self.next_state(&publisher.team, &update, previous, now)?)
+        } else {
+            None
+        };
+        let driver = Driver {
+            id: publisher.driver.id,
+            name: update.driver.clone(),
+            in_car: update.reason != Reason::StoppedDriving,
+        };
+        let driver_changed = driver != publisher.driver;
+        publisher.driver = driver;
         if let Some(car) = &changed {
             publisher.state = Some(car.clone());
         }
@@ -459,36 +559,28 @@ impl Hub {
         }
         write_attachment(ws, &publisher)?;
 
-        ws.send(&Ack {
+        ws.send(&ToClient::Ack(Ack {
             interval: interval.map(|interval| interval.as_secs()),
             saved_laps: update.laps.iter().map(|lap| lap.lap).collect(),
-        })?;
+        }))?;
         if let Some(car) = changed {
             self.broadcast_car(car, now)?;
         }
-        if publisher.early > MAX_EARLY {
-            return self.disconnect(ws, "sending too often");
+        if driver_changed {
+            self.broadcast_team(&publisher.team, now)?;
         }
         Ok(())
     }
 
-    /// Works out a car's new state, or `None` if the update is from a driver who has already
-    /// been replaced.
+    /// Works out a car's new state.
     fn next_state(
         &self,
         team: &TeamRef,
         update: &Update,
         previous: Option<CarState>,
         now: u64,
-    ) -> Result<Option<CarState>> {
+    ) -> Result<CarState> {
         let leaving = update.reason == Reason::StoppedDriving;
-        if leaving
-            && previous
-                .as_ref()
-                .is_some_and(|car| car.driver != update.driver)
-        {
-            return Ok(None);
-        }
         let burn = self.recent_burn(&team.id, &update.car)?;
         // A driver who just got in, or is getting out, can't fill in everything yet.
         let before = previous.as_ref();
@@ -506,7 +598,7 @@ impl Hub {
             .zip(long_average)
             .zip(fuel)
             .map(|((laps, per_lap), fuel)| race::fuel_to_add(laps, per_lap, fuel));
-        Ok(Some(CarState {
+        Ok(CarState {
             team: team.id.clone(),
             team_name: team.name.clone(),
             car: update.car.clone(),
@@ -531,7 +623,7 @@ impl Hub {
                 .zip(tank)
                 .map(|(add, tank)| race::stops(add, tank)),
             updated_at: now,
-        }))
+        })
     }
 
     /// Ends a misbehaving connection and refuses its address for a while.
@@ -557,10 +649,27 @@ impl Hub {
         if let Some(viewer) = read_attachment::<Viewer>(ws)? {
             write_attachment(ws, &())?;
             for team in &viewer.teams {
-                self.broadcast_watchers(team, now)?;
+                self.broadcast_team(team, now)?;
             }
             return Ok(());
         }
+        let Some(publisher) = read_attachment::<Publisher>(ws)? else {
+            return Ok(());
+        };
+        self.park(ws, now)?;
+        write_attachment(ws, &())?;
+        if self.drivers(&publisher.team.id)?.is_empty() {
+            // The team is offline, so next time starts with whoever is in the car.
+            self.sql.exec(
+                "UPDATE race_teams SET picked = NULL WHERE id = ?",
+                vec![publisher.team.id.as_str().into()],
+            )?;
+        }
+        self.broadcast_team(&publisher.team, now)
+    }
+
+    /// Marks the car this client was reporting as no longer updating.
+    fn park(&self, ws: &WebSocket, now: u64) -> Result<()> {
         let Some(mut publisher) = read_attachment::<Publisher>(ws)? else {
             return Ok(());
         };
@@ -588,17 +697,17 @@ impl Hub {
         let packet = Packet {
             now,
             cars: vec![car],
-            watchers: vec![],
+            teams: vec![],
             full: vec![],
         };
         self.send_to_viewers(&team, &packet)
     }
 
-    fn broadcast_watchers(&self, team: &TeamRef, now: u64) -> Result<()> {
+    fn broadcast_team(&self, team: &TeamRef, now: u64) -> Result<()> {
         let packet = Packet {
             now,
             cars: vec![],
-            watchers: vec![self.watchers(team)?],
+            teams: vec![self.team_state(team)?],
             full: vec![],
         };
         self.send_to_viewers(&team.id, &packet)
@@ -615,21 +724,27 @@ impl Hub {
         Ok(())
     }
 
-    fn watchers(&self, team: &TeamRef) -> Result<Watchers> {
+    fn team_state(&self, team: &TeamRef) -> Result<TeamState> {
+        Ok(TeamState {
+            team: team.id.clone(),
+            team_name: team.name.clone(),
+            drivers: self.drivers(&team.id)?,
+            picked: self.team_row(&team.id)?.picked,
+            watching: self.watching(&team.id)?,
+        })
+    }
+
+    fn watching(&self, team: &str) -> Result<Vec<String>> {
         let mut names = Vec::new();
         for ws in self.state.get_websockets_with_tag(VIEWER) {
             if let Some(viewer) = read_attachment::<Viewer>(&ws)?
-                && viewer.watches(&team.id)
+                && viewer.watches(team)
             {
                 names.push(viewer.name);
             }
         }
         names.sort_by_key(|name| name.to_lowercase());
-        Ok(Watchers {
-            team: team.id.clone(),
-            team_name: team.name.clone(),
-            names,
-        })
+        Ok(names)
     }
 
     fn publishers(&self) -> Result<Vec<Publisher>> {
@@ -763,6 +878,10 @@ impl Hub {
             ("DELETE FROM cars WHERE updated_at < ?", cutoff),
             ("DELETE FROM laps WHERE saved_at < ?", cutoff),
             (
+                "DELETE FROM race_teams WHERE last_used < ?",
+                now.saturating_sub(KEEP_TEAM_MS),
+            ),
+            (
                 "DELETE FROM budget WHERE day < ?",
                 Budget::day(cutoff / 1000),
             ),
@@ -780,15 +899,8 @@ fn log_error(event: &str, result: Result<()>) {
     }
 }
 
-fn new_key(name: &str) -> Result<TeamKey> {
-    Ok(TeamKey {
-        name: name.into(),
-        key: random_hex::<24>()?,
-    })
-}
-
-fn random_hex<const BYTES: usize>() -> Result<String> {
-    let mut bytes = [0; BYTES];
+fn new_key() -> Result<String> {
+    let mut bytes = [0; 24];
     getrandom::fill(&mut bytes).map_err(|error| worker::Error::RustError(error.to_string()))?;
     Ok(hex(&bytes))
 }

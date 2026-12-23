@@ -8,7 +8,9 @@ pub struct Session {
     pub team_racing: bool,
     pub user_id: i64,
     pub team_id: i64,
-    /// Whoever iRacing lists in this user's car. In a team race that can be a teammate.
+    pub team_name: String,
+    /// Whoever iRacing lists in this user's car. While a teammate drives, the user's own name
+    /// appears nowhere, only their `user_id`.
     pub driver_id: i64,
     pub driver_name: String,
     /// The most fuel this car may carry here, in the units of `FuelLevel`.
@@ -54,6 +56,9 @@ impl Session {
                 }
                 ("DriverInfo", "UserID") if in_own_car => session.driver_id = number(),
                 ("DriverInfo", "TeamID") if in_own_car => session.team_id = number(),
+                ("DriverInfo", "TeamName") if in_own_car => {
+                    session.team_name = value.trim_matches('"').into();
+                }
                 _ => {}
             }
         }
@@ -96,6 +101,7 @@ mod tests {
             "   UserName: Zoë: O'Neil",
             "   UserID: 42",
             "   TeamID: 99",
+            "   TeamName: Team: Black  000",
             " - CarIdx: 8",
             "   UserName: Other",
             "   UserID: 2",
@@ -108,6 +114,7 @@ mod tests {
             team_racing: true,
             user_id: 42,
             team_id: 99,
+            team_name: "Team: Black  000".into(),
             driver_id: 42,
             driver_name: "Zoë: O'Neil".into(),
             tank: Some(60.0),

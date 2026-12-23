@@ -13,7 +13,8 @@ cp .dev.vars.example .dev.vars
 npm run dev
 ```
 
-Open <http://localhost:8787/#dev-a>. The first build takes a few minutes.
+The first build takes a few minutes. Then start `fuel-relay --solo`, get in a car, and press Enter in its
+window to open the page.
 
 With the Worker running, test it from the repo root:
 
@@ -38,25 +39,20 @@ cargo test -p fuel-relay-tools -p fuel-relay-client -- --ignored
    This uploads the Worker, the hub and the viewer page, and prints the address. The hub is created
    on its first use. A later deploy keeps the teams but briefly disconnects everyone.
 
-## Add a team
+3. Put that address in `DEFAULT` in `crates/client/src/relay.rs`, and build the driver app.
 
-Open the address, type a team name and press **Create team**. The page shows the team link **once**.
-Send it to everyone in the team. Each person then:
+## Use it
 
-1. Starts `fuel-relay.exe` once.
-2. Opens the team link in a browser and enters their name.
-3. Presses **Connect the app on this PC**, lets the browser open Fuel Relay, and presses Enter in
-   its window.
+There is nothing to set up. Each driver starts `fuel-relay.exe` and leaves it running. In a team session
+the team goes online by itself, under its iRacing name.
 
-After that they only leave the app running. Whoever is in the car sends, and driver swaps need no
-clicks. Someone who only watches can skip steps 1 and 3. Each team has 8 slots for watching.
-Opening a second team's link adds that team to the page.
+- **Open the page:** press Enter in the app's window. For someone without the app, send them the link it
+  shows. Each team has 8 places for watching.
+- **Driver swap:** anyone on the page presses the new driver's name. Only that driver's app sends fuel.
+- The team goes offline when the last app leaves the session.
 
-If the link leaks, use **Replace a team's link** on the page, then everyone opens the new one and
-connects their app again. If nobody has the link any more, create a new team.
-
-There is room for 12 teams. Change `MAX_TEAMS` in `wrangler.toml` and redeploy for more, but they all
-share one daily allowance.
+There is room for 12 teams online. Change `MAX_TEAMS` in `wrangler.toml` and redeploy for more, but they
+all share one daily allowance.
 
 ## Driver app
 
@@ -66,14 +62,12 @@ Build it from the repo root:
 cargo build --release -p fuel-relay-client
 ```
 
-The result is `target/release/fuel-relay.exe`. It sends only while its user is in the car in a team
-session. It remembers the team link in `%APPDATA%\FuelRelay`. The link can also be pasted into its
-window instead of using the page's button. To uninstall, delete the program, that folder and the
-registry key `HKCU\Software\Classes\fuel-relay`.
+The result is `target/release/fuel-relay.exe`. It keeps only the user's own iRacing name, in
+`%APPDATA%\FuelRelay`.
 
-- `fuel-relay --setup` joins another team.
-- `fuel-relay --solo` also sends outside team sessions, for trying it out. It uses the shared daily
+- `fuel-relay --solo` also works outside team sessions, for trying it out. It uses the shared daily
   allowance.
+- `fuel-relay --relay http://localhost:8787` uses another relay.
 
 ## Check usage
 

@@ -14,7 +14,9 @@ const CLOSE_UNKNOWN = 4003;
 
 const $ = (id) => document.getElementById(id);
 const cars = new Map();
-const watchers = new Map();
+const teams = new Map();
+// Each team keeps its elements, so buttons don't vanish under the cursor or lose focus.
+const sections = new Map();
 let keys = JSON.parse(localStorage.getItem("keys") ?? "[]");
 let name = localStorage.getItem("name") ?? "";
 let full = [];
@@ -28,13 +30,20 @@ let retryDelay = CONNECT_GAP_MS;
 // Set when reconnecting by itself would be wrong. Cleared by the Resume button.
 let stopped = "";
 
-// A link can carry keys after the #, which browsers never send to the server.
+// A link can carry keys after the #, which browsers never send to the server. The app's own link
+// also carries the driver's name.
 function takeKeysFromLink() {
-  const found = location.hash.slice(1).split(",").filter((key) => /^[A-Za-z0-9-]+$/.test(key));
+  const parts = location.hash.slice(1).split(",");
+  const found = parts.filter((key) => /^[A-Za-z0-9-]+$/.test(key));
   if (!found.length) return;
+  const hex = parts.find((part) => /^name\.([0-9a-f]{2})+$/.test(part))?.slice(5);
+  if (hex) {
+    const bytes = Uint8Array.from(hex.match(/../g), (pair) => parseInt(pair, 16));
+    name = [...new TextDecoder().decode(bytes)].slice(0, 24).join("");
+    $("name").value = name;
+  }
   history.replaceState(null, "", location.pathname);
-  // The link opened last is the one the app gets.
-  save(name, [...keys.filter((key) => !found.includes(key)), ...found]);
+  save(name, [...keys, ...found]);
 }
 
 function save(nextName, nextKeys) {
@@ -43,7 +52,7 @@ function save(nextName, nextKeys) {
   localStorage.setItem("name", name);
   localStorage.setItem("keys", JSON.stringify(keys));
   cars.clear();
-  watchers.clear();
+  teams.clear();
   full = [];
   restart();
 }
@@ -99,7 +108,7 @@ function connect() {
     clockOffset = packet.now - Date.now();
     if (packet.full.length) full = packet.full;
     for (const car of packet.cars) cars.set(`${car.team}/${car.car}`, car);
-    for (const team of packet.watchers) watchers.set(team.team, team);
+    for (const team of packet.teams) teams.set(team.team, team);
     render();
   };
   ws.onclose = (event) => {
@@ -107,7 +116,7 @@ function connect() {
     socket = null;
     if (event.code === CLOSE_REPLACED) stopped = `${name} connected somewhere else`;
     else if (event.code === CLOSE_FULL) stopped = `All ${TEAM_SLOTS} slots are taken`;
-    else if (event.code === CLOSE_UNKNOWN) stopped = "This link doesn't work any more. Ask your team for a new one";
+    else if (event.code === CLOSE_UNKNOWN) stopped = "This link doesn't work any more. Open the page from the app again";
     else {
       retryIn(retryDelay);
       retryDelay = Math.min(retryDelay * 2, RETRY_MAX_MS);
@@ -156,7 +165,7 @@ function carCard(car) {
   node.classList.toggle("stale", !car.connected || old > STALE_MS);
   const laps = element("p", "laps", number(car.laps_left, 1));
   laps.append(element("small", "", " laps left"));
-  const where = !car.connected ? "Not connected" : car.on_pit_road ? "On pit road" : `Lap ${car.lap}`;
+  const where = !car.connected ? "Not updating" : car.on_pit_road ? "On pit road" : `Lap ${car.lap}`;
   node.append(
     element("h3", "", `${car.team_name} · ${car.driver}`),
     element("p", "detail", `${where}, ${age(old)}`),
@@ -183,14 +192,62 @@ function averages(car) {
   return list;
 }
 
-function teamSection(id, teamName, connected) {
-  const section = element("section", "", "");
-  section.append(element("h2", "", teamName));
-  const slots = element("ul", "slots", "");
-  const names = connected ? watchers.get(id)?.names ?? [] : [];
-  slots.setAttribute("aria-label", `Watching ${teamName}`);
-  for (let slot = 0; slot < TEAM_SLOTS; slot++) {
-    slots.append(names[slot] ? element("li", "", names[slot]) : element("li", "free", "Free"));
+function newSection() {
+  const node = element("section", "", "");
+  const parts = {
+    title: element("h2", "", ""),
+    drivers: element("div", "drivers", ""),
+    hint: element("p", "hint", ""),
+    cars: element("div", "cars", ""),
+    slots: element("ul", "slots", ""),
+  };
+  parts.drivers.setAttribute("role", "group");
+  parts.hint.setAttribute("role", "status");
+  node.append(...Object.values(parts));
+  return { node, parts, shown: "" };
+}
+
+function pick(team, driver) {
+  if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ team, driver }));
+}
+
+function driverButton(team, driver) {
+  const button = element("button", "", driver.name);
+  button.type = "button";
+  button.setAttribute("aria-pressed", String(driver.id === team.picked));
+  if (driver.in_car) button.append(element("small", "", " in the car"));
+  button.addEventListener("click", () => { if (driver.id !== team.picked) pick(team.team, driver.id); });
+  return button;
+}
+
+function hint(team) {
+  const picked = team.drivers.find((driver) => driver.id === team.picked);
+  const inCar = team.drivers.find((driver) => driver.in_car);
+  if (!team.drivers.length) return "Offline. Nobody in this team has the app connected";
+  if (picked?.in_car) return "";
+  if (inCar) return `${inCar.name} is in the car. Pick them to see their fuel`;
+  if (picked) return `${picked.name} isn't in the car yet`;
+  return team.picked == null ? "Nobody is in the car yet" : "The picked driver's app is offline. Pick someone else";
+}
+
+function updateSection(section, id, open) {
+  const { parts } = section;
+  const team = teams.get(id);
+  const signature = JSON.stringify([team, open]);
+  if (section.shown !== signature) {
+    section.shown = signature;
+    parts.title.textContent = team.team_name;
+    parts.drivers.setAttribute("aria-label", `Current driver for ${team.team_name}`);
+    const focused = [...parts.drivers.children].indexOf(document.activeElement);
+    const buttons = team.drivers.map((driver) => driverButton(team, driver));
+    for (const button of buttons) button.disabled = !open;
+    parts.drivers.replaceChildren(...buttons);
+    buttons[focused]?.focus();
+    parts.hint.textContent = open ? hint(team) : "";
+    parts.slots.setAttribute("aria-label", `Watching ${team.team_name}`);
+    parts.slots.hidden = !open;
+    parts.slots.replaceChildren(...Array.from({ length: TEAM_SLOTS }, (_, slot) =>
+      team.watching[slot] ? element("li", "", team.watching[slot]) : element("li", "free", "Free")));
   }
   // A car has separate data for practice, qualifying and race. Show only the newest.
   const newest = new Map();
@@ -200,17 +257,13 @@ function teamSection(id, teamName, connected) {
     if (!(newest.get(event)?.updated_at > car.updated_at)) newest.set(event, car);
   }
   const teamCars = [...newest.values()].sort((a, b) => b.updated_at - a.updated_at);
-  const grid = element("div", "cars", "");
-  grid.append(...teamCars.map(carCard));
-  if (connected) section.append(slots);
-  section.append(teamCars.length ? grid : element("p", "detail", "No car on track yet"));
-  return section;
+  parts.cars.replaceChildren(...teamCars.map(carCard));
 }
 
 function render() {
   const open = socket?.readyState === WebSocket.OPEN;
   document.body.classList.toggle("paused", !open);
-  const status = !keys.length ? "Open the link your team shared, or create a team below"
+  const status = !keys.length ? "Press Enter in the Fuel Relay app to open your team here"
     : !name ? "Enter your name to start"
     : stopped ? stopped
     : open ? (full.length ? `Connected. No free slot in ${full.join(", ")}` : "Connected")
@@ -220,75 +273,26 @@ function render() {
   // Only touch the text when it changes, or screen readers repeat it every second.
   if ($("status").textContent !== status) $("status").textContent = status;
   $("resume").hidden = !stopped;
-  $("app").hidden = !keys.length || !navigator.userAgent.includes("Windows");
 
-  const teams = new Map();
-  for (const team of watchers.values()) teams.set(team.team, team.team_name);
-  for (const car of cars.values()) teams.set(car.team, car.team_name);
-  const sorted = [...teams].sort(([, a], [, b]) => a.localeCompare(b));
-  $("teams").replaceChildren(...sorted.map(([id, teamName]) => teamSection(id, teamName, open)));
+  const ids = [...teams.values()].sort((a, b) => a.team_name.localeCompare(b.team_name)).map((team) => team.team);
+  for (const id of sections.keys()) if (!teams.has(id)) sections.delete(id);
+  for (const id of ids) {
+    if (!sections.has(id)) sections.set(id, newSection());
+    updateSection(sections.get(id), id, open);
+  }
+  const nodes = ids.map((id) => sections.get(id).node);
+  const current = [...$("teams").children];
+  if (nodes.length !== current.length || nodes.some((node, i) => node !== current[i])) $("teams").replaceChildren(...nodes);
 }
 
 // Accepts a whole link or just its key.
-const teamLink = (key) => `${location.origin}/#${key}`;
 const keyFromLink = (text) => text.slice(text.lastIndexOf("#") + 1).trim();
 
-// Asks for a team's key and shows it as a link. It can't be fetched again later.
-async function requestLink(form, path, body) {
-  const button = form.querySelector("button");
-  button.disabled = true;
-  $("problem").textContent = "";
-  try {
-    const response = await fetch(path, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    if (!response.ok) throw new Error(await response.text());
-    const team = await response.json();
-    form.reset();
-    $("link-title").textContent = `Link for ${team.name}`;
-    $("link").value = teamLink(team.key);
-    $("new-link").hidden = false;
-    $("link-title").focus();
-    save(name, [...keys.filter((key) => key !== body.key), team.key]);
-  } catch (error) {
-    $("problem").textContent = error instanceof TypeError ? "Couldn't reach Fuel Relay. Try again" : error.message;
-  } finally {
-    button.disabled = false;
-  }
-}
-
 $("name").value = name;
-$("create").addEventListener("submit", (event) => {
-  event.preventDefault();
-  requestLink(event.target, "/api/teams", { name: $("team-name").value });
-});
-$("replace").addEventListener("submit", (event) => {
-  event.preventDefault();
-  if (!confirm("Replace this team's link? The old one stops working straight away.")) return;
-  requestLink(event.target, "/api/teams/replace-key", { key: keyFromLink($("old-link").value) });
-});
-$("copy").addEventListener("click", async () => {
-  $("link").select();
-  try {
-    await navigator.clipboard.writeText($("link").value);
-    $("copy").textContent = "Copied";
-  } catch {
-    $("copy").textContent = "Press Ctrl+C";
-  }
-  setTimeout(() => { $("copy").textContent = "Copy"; }, 2000);
-});
-$("link-done").addEventListener("click", () => {
-  $("new-link").hidden = true;
-  $("link").value = "";
-});
-// Windows opens the driver app for this kind of address, once the app has been started before.
-$("connect-app").addEventListener("click", () => { location.href = `fuel-relay:${teamLink(keys.at(-1))}`; });
 $("settings").addEventListener("submit", (event) => {
   event.preventDefault();
   const key = keyFromLink($("key").value);
-  save($("name").value, key ? [...keys.filter((old) => old !== key), key] : keys);
+  save($("name").value, key ? [...keys, key] : keys);
   $("key").value = "";
 });
 $("forget").addEventListener("click", () => save(name, []));

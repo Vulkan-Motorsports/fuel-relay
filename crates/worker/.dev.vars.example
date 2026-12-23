@@ -1,4 +1,2 @@
-# Test teams for local development. Each one's key is the same as its name.
-DEV_TEAMS="dev-a,dev-b,dev-c"
-# Each test run creates a team
+# The tests put many teams online
 MAX_TEAMS="1000"
